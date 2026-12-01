@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.jpg binary
+*.png binary
+
+# Collapse auto-synced Jupytext mirrors in GitHub diffs and Linguist stats
+**/notebook/*.py linguist-generated=true
