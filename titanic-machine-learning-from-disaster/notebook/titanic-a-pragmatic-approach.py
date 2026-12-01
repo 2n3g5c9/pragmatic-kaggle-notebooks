@@ -162,13 +162,19 @@ for entry in sorted(Path("../input").iterdir()):
 
 # %%
 # Common model algorithms
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 import lightgbm as lgb
 
 # Visualization
 import matplotlib.pyplot as plt
 import seaborn as sns
 from catboost import CatBoostClassifier
-from matplotlib.ticker import PercentFormatter
+from matplotlib.axes import Axes
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+from matplotlib.ticker import MaxNLocator, PercentFormatter
 from sklearn import ensemble, model_selection, neighbors
 
 # Common model helpers
@@ -178,12 +184,681 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
 
-# Configure visualization defaults
+# Configure modern, clean visualization defaults
 # %matplotlib inline
-plt.style.use("ggplot")
-sns.set_style("white")
-sns.set_palette("Set2")
-plt.rcParams["figure.figsize"] = (18, 4)
+COLORS = {
+    "ink": "#0F172A",
+    "slate": "#475569",
+    "muted": "#64748B",
+    "grid": "#E2E8F0",
+    "spine": "#CBD5E1",
+    "surface": "#F8FAFC",
+    "train": "#2563EB",
+    "train_soft": "#60A5FA",
+    "test": "#D97706",
+    "test_soft": "#FBBF24",
+    "survived": "#0D9488",
+    "perished": "#94A3B8",
+    "missing": "#E15759",
+    "present": "#EEF2F6",
+    "accent": "#6366F1",
+}
+
+SURVIVAL_PALETTE = {0: COLORS["perished"], 1: COLORS["survived"]}
+SURVIVAL_LABELS = {0: "Did not survive", 1: "Survived"}
+EMBARKED_PALETTE = {"S": "#2563EB", "C": "#0D9488", "Q": "#F59E0B"}
+EMBARKED_LABELS = {"S": "Southampton (S)", "C": "Cherbourg (C)", "Q": "Queenstown (Q)"}
+SEX_PALETTE = {"male": "#2563EB", "female": "#E15759"}
+SEX_LABELS = {"male": "Male", "female": "Female"}
+PCLASS_PALETTE = {1: "#1E3A8A", 2: "#3B82F6", 3: "#93C5FD"}
+PCLASS_LABELS = {1: "1st Class", 2: "2nd Class", 3: "3rd Class"}
+JSD_PALETTE = ["#2563EB", "#0D9488", "#D97706", "#6366F1"]
+
+sns.set_theme(
+    style="white",
+    rc={
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FFFFFF",
+        "figure.dpi": 130,
+        "savefig.dpi": 130,
+        "savefig.bbox": "tight",
+        "savefig.pad_inches": 0.18,
+        "figure.figsize": (11, 4.2),
+        "font.family": "sans-serif",
+        "font.sans-serif": ["Helvetica Neue", "Arial", "DejaVu Sans"],
+        "text.color": COLORS["ink"],
+        "axes.labelcolor": COLORS["slate"],
+        "axes.titlecolor": COLORS["ink"],
+        "axes.titlesize": 11.5,
+        "axes.titleweight": "semibold",
+        "axes.titlepad": 12,
+        "figure.titlesize": 13,
+        "figure.titleweight": "bold",
+        "axes.labelsize": 10,
+        "axes.labelweight": "medium",
+        "axes.labelpad": 8,
+        "xtick.labelsize": 9.5,
+        "ytick.labelsize": 9.5,
+        "xtick.color": COLORS["slate"],
+        "ytick.color": COLORS["slate"],
+        "xtick.major.size": 0,
+        "ytick.major.size": 0,
+        "xtick.major.pad": 6,
+        "ytick.major.pad": 6,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.edgecolor": COLORS["spine"],
+        "axes.linewidth": 0.9,
+        "axes.axisbelow": True,
+        "grid.color": COLORS["grid"],
+        "grid.linewidth": 0.8,
+        "grid.alpha": 0.85,
+        "legend.frameon": False,
+        "legend.fontsize": 9.5,
+        "legend.title_fontsize": 9.5,
+    },
+)
+
+
+def style_ax(
+    ax: Axes,
+    *,
+    grid_axis: str | None = "y",
+    hide_left: bool = False,
+    hide_bottom: bool = False,
+) -> Axes:
+    """Apply clean editorial spine and grid styling to an Axes."""
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_visible(not hide_left)
+    ax.spines["bottom"].set_visible(not hide_bottom)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(COLORS["spine"])
+        ax.spines[side].set_linewidth(0.9)
+    ax.set_axisbelow(True)
+    ax.grid(False)
+    if grid_axis in ("x", "y", "both"):
+        ax.grid(axis=grid_axis, color=COLORS["grid"], linewidth=0.8, alpha=0.85)
+    return ax
+
+
+def _contrast_text_color(hex_color: str) -> str:
+    """Return high-contrast ink or white text color for a hex background."""
+    cleaned = hex_color.lstrip("#")
+    r, g, b = (int(cleaned[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+    luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return "#FFFFFF" if luminance < 0.56 else COLORS["ink"]
+
+
+def plot_survival_distributions(
+    dataset: pd.DataFrame,
+    feature: str,
+    *,
+    bins: int | str = 24,
+) -> None:
+    """Compare a continuous feature's distribution by survival status."""
+    valid = dataset[[feature, "Survived"]].dropna()
+    bin_edges = np.histogram_bin_edges(valid[feature].to_numpy(), bins=bins)
+
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(11.5, 4.0), sharex=True, sharey=True, constrained_layout=True
+    )
+    panels = [
+        (ax1, 0, "Did Not Survive", COLORS["perished"], "#475569"),
+        (ax2, 1, "Survived", COLORS["survived"], "#0F766E"),
+    ]
+    for ax, outcome, label, fill_color, line_color in panels:
+        series = valid.loc[valid["Survived"] == outcome, feature]
+        sns.histplot(
+            series,
+            bins=bin_edges,
+            stat="density",
+            kde=True,
+            ax=ax,
+            color=fill_color,
+            alpha=0.45,
+            edgecolor="#FFFFFF",
+            linewidth=0.7,
+            line_kws={"linewidth": 2.0, "color": line_color},
+        )
+        med = float(series.median())
+        ax.axvline(med, color=line_color, linestyle="--", linewidth=1.2, alpha=0.9)
+        ax.text(
+            0.97,
+            0.93,
+            f"Median = {med:.1f}",
+            transform=ax.transAxes,
+            ha="right",
+            va="top",
+            fontsize=9,
+            fontweight="medium",
+            color=line_color,
+            bbox={
+                "boxstyle": "round,pad=0.32",
+                "facecolor": COLORS["surface"],
+                "edgecolor": COLORS["grid"],
+                "linewidth": 0.8,
+            },
+        )
+        ax.set_title(f"{label} (n = {len(series):,})", loc="left")
+        ax.set_xlabel(feature)
+        style_ax(ax, grid_axis="y")
+
+    ax1.set_ylabel("Density")
+    ax2.set_ylabel("")
+    fig.suptitle(f"{feature} Distribution by Survival Status", x=0.01, ha="left")
+
+
+def plot_train_test_dist(
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    feature: str,
+    *,
+    discrete: bool = False,
+    bins: int | str = 25,
+) -> None:
+    """Compare Train vs. Test marginal distributions on shared scales."""
+    train_vals = train[feature].dropna()
+    test_vals = test[feature].dropna()
+
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(11.5, 4.0), sharex=True, sharey=True, constrained_layout=True
+    )
+
+    if discrete:
+        max_val = int(max(train_vals.max(), test_vals.max()))
+        categories = list(range(max_val + 1))
+        train_props = train_vals.value_counts(normalize=True).reindex(categories, fill_value=0.0)
+        test_props = test_vals.value_counts(normalize=True).reindex(categories, fill_value=0.0)
+        ymax = float(max(train_props.max(), test_props.max())) * 1.18
+
+        for ax, props, count, split_name, color in [
+            (ax1, train_props, len(train_vals), "Train Set", COLORS["train"]),
+            (ax2, test_props, len(test_vals), "Test Set", COLORS["test"]),
+        ]:
+            bars = ax.bar(
+                categories,
+                props.to_numpy(),
+                width=0.66,
+                color=color,
+                alpha=0.86,
+                edgecolor="#FFFFFF",
+                linewidth=0.8,
+            )
+            for bar, val in zip(bars, props.to_numpy(), strict=True):
+                if val >= 0.01:
+                    ax.text(
+                        bar.get_x() + bar.get_width() / 2,
+                        val + ymax * 0.02,
+                        f"{val:.1%}",
+                        ha="center",
+                        va="bottom",
+                        fontsize=8.5,
+                        color=COLORS["slate"],
+                    )
+            ax.set_xticks(categories)
+            ax.set_ylim(0, ymax)
+            ax.yaxis.set_major_formatter(PercentFormatter(xmax=1))
+            ax.set_title(f"{split_name} (n = {count:,})", loc="left")
+            ax.set_xlabel(feature)
+            style_ax(ax, grid_axis="y")
+
+        ax1.set_ylabel("Share of passengers")
+        ax2.set_ylabel("")
+    else:
+        combined = np.concatenate([train_vals.to_numpy(), test_vals.to_numpy()])
+        bin_edges = np.histogram_bin_edges(combined, bins=bins)
+        for ax, vals, split_name, color in [
+            (ax1, train_vals, "Train Set", COLORS["train"]),
+            (ax2, test_vals, "Test Set", COLORS["test"]),
+        ]:
+            sns.histplot(
+                vals,
+                bins=bin_edges,
+                stat="density",
+                kde=True,
+                ax=ax,
+                color=color,
+                alpha=0.35,
+                edgecolor="#FFFFFF",
+                linewidth=0.7,
+                line_kws={"linewidth": 2.0, "color": color},
+            )
+            med = float(vals.median())
+            ax.axvline(med, color=color, linestyle="--", linewidth=1.2, alpha=0.9)
+            ax.text(
+                0.97,
+                0.93,
+                f"Median = {med:.1f}",
+                transform=ax.transAxes,
+                ha="right",
+                va="top",
+                fontsize=9,
+                fontweight="medium",
+                color=color,
+                bbox={
+                    "boxstyle": "round,pad=0.32",
+                    "facecolor": COLORS["surface"],
+                    "edgecolor": COLORS["grid"],
+                    "linewidth": 0.8,
+                },
+            )
+            ax.set_title(f"{split_name} (n = {len(vals):,})", loc="left")
+            ax.set_xlabel(feature)
+            style_ax(ax, grid_axis="y")
+
+        ax1.set_ylabel("Density")
+        ax2.set_ylabel("")
+
+    fig.suptitle(f"{feature} Distribution: Train vs. Test", x=0.01, ha="left")
+
+
+def plot_survival_rate(
+    dataset: pd.DataFrame,
+    feature: str,
+    *,
+    order: Sequence[object] | None = None,
+    labels: Mapping[Any, str] | None = None,
+    title: str | None = None,
+) -> None:
+    """Plot survival probability by category with 95% CI, sample sizes, and overall baseline."""
+    valid = dataset[[feature, "Survived"]].dropna()
+    cats = list(order) if order is not None else sorted(valid[feature].unique().tolist())
+    grouped = valid.groupby(feature, observed=False)["Survived"]
+    means = grouped.mean().reindex(cats).fillna(0.0)
+    counts = grouped.count().reindex(cats).fillna(0).astype(int)
+    baseline = float(valid["Survived"].mean())
+
+    bar_colors = [
+        COLORS["survived"] if float(means.loc[c]) >= baseline else COLORS["perished"] for c in cats
+    ]
+    bar_width = 0.42 if len(cats) <= 2 else (0.5 if len(cats) == 3 else 0.6)
+
+    _, ax = plt.subplots(figsize=(10.5, 4.2), constrained_layout=True)
+    sns.barplot(
+        data=valid,
+        x=feature,
+        y="Survived",
+        order=cats,
+        hue=feature,
+        hue_order=cats,
+        palette=bar_colors,
+        saturation=1.0,
+        legend=False,
+        errorbar=("ci", 95),
+        seed=0,
+        err_kws={"color": COLORS["ink"], "linewidth": 1.35, "alpha": 0.72},
+        capsize=0.08,
+        width=bar_width,
+        edgecolor="#FFFFFF",
+        linewidth=0.8,
+        ax=ax,
+    )
+
+    ci_tops: dict[int, float] = {}
+    for line in ax.lines:
+        xdata = np.asarray(line.get_xdata(), dtype=float)
+        ydata = np.asarray(line.get_ydata(), dtype=float)
+        if xdata.size == 0 or not np.any(np.isfinite(xdata)) or not np.any(np.isfinite(ydata)):
+            continue
+        idx = round(float(np.nanmean(xdata)))
+        if 0 <= idx < len(cats):
+            ci_tops[idx] = max(ci_tops.get(idx, 0.0), float(np.nanmax(ydata)))
+
+    ax.axhline(
+        baseline,
+        color=COLORS["slate"],
+        linestyle="--",
+        linewidth=1.15,
+        alpha=0.85,
+        zorder=2,
+    )
+
+    for idx, cat in enumerate(cats):
+        rate = float(means.loc[cat])
+        top = max(rate, ci_tops.get(idx, rate))
+        ax.text(
+            idx,
+            top + 0.028,
+            f"{rate:.1%}",
+            ha="center",
+            va="bottom",
+            fontsize=8.8,
+            fontweight="semibold",
+            color=COLORS["ink"] if rate >= baseline else COLORS["slate"],
+            bbox={"facecolor": "#FFFFFF", "edgecolor": "none", "pad": 1.0, "alpha": 0.92},
+            zorder=5,
+        )
+
+    tick_labels = [
+        f"{labels[c] if labels and c in labels else c}\n(n={int(counts.loc[c]):,})" for c in cats
+    ]
+    ax.set_xticks(range(len(cats)))
+    ax.set_xticklabels(tick_labels)
+    ax.set_ylim(0, 1.15)
+    ax.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    ax.yaxis.set_major_formatter(PercentFormatter(xmax=1))
+    ax.set_xlabel(feature)
+    ax.set_ylabel("Survival rate (95% CI)")
+    ax.set_title(title or f"Survival Rate by {feature}", loc="left", pad=14)
+    ax.legend(
+        handles=[
+            Patch(facecolor=COLORS["survived"], label="At or above avg"),
+            Patch(facecolor=COLORS["perished"], label="Below avg"),
+            Line2D(
+                [0],
+                [0],
+                color=COLORS["slate"],
+                linestyle="--",
+                linewidth=1.2,
+                label=f"Overall avg ({baseline:.1%})",
+            ),
+        ],
+        loc="lower right",
+        bbox_to_anchor=(1.0, 1.02),
+        ncol=3,
+        handlelength=1.4,
+        columnspacing=1.1,
+    )
+    style_ax(ax, grid_axis="y")
+
+
+def plot_jsd_comparison(data: Mapping[str, Sequence[float]], *, title: str) -> None:
+    """Plot horizontal bootstrap Jensen-Shannon divergence boxplots with median annotations."""
+    jsd_df = pd.DataFrame({k: list(v) for k, v in data.items()})
+    height = max(3.2, 1.1 + 0.72 * len(jsd_df.columns))
+    _, ax = plt.subplots(figsize=(10.5, height), constrained_layout=True)
+
+    sns.boxplot(
+        data=jsd_df,
+        ax=ax,
+        orient="h",
+        width=0.52,
+        linewidth=1.1,
+        palette=JSD_PALETTE[: len(jsd_df.columns)],
+        saturation=1.0,
+        boxprops={"alpha": 0.82, "edgecolor": COLORS["slate"]},
+        medianprops={"color": COLORS["ink"], "linewidth": 1.8},
+        whiskerprops={"color": COLORS["slate"], "linewidth": 1.0},
+        capprops={"color": COLORS["slate"], "linewidth": 1.0},
+        flierprops={
+            "marker": "o",
+            "markersize": 3.5,
+            "markerfacecolor": COLORS["muted"],
+            "markeredgecolor": "none",
+            "alpha": 0.45,
+        },
+    )
+
+    xmax = float(jsd_df.to_numpy().max())
+    ax.set_xlim(0, xmax * 1.24)
+    for idx, col in enumerate(jsd_df.columns):
+        med = float(jsd_df[col].median())
+        ax.text(
+            xmax * 1.03,
+            idx,
+            f"median = {med:.4f}",
+            ha="left",
+            va="center",
+            fontsize=8.8,
+            color=COLORS["slate"],
+        )
+
+    ax.set_xlabel("Jensen-Shannon divergence (nats)")
+    ax.set_ylabel("")
+    ax.set_title(title, loc="left")
+    style_ax(ax, grid_axis="x")
+
+
+def plot_bivariate_scatter(
+    dataset: pd.DataFrame,
+    x: str,
+    y: str,
+    *,
+    x_jitter: float = 0.0,
+    y_jitter: float = 0.0,
+    title: str | None = None,
+) -> None:
+    """Plot a clean bivariate scatter colored semantically by survival status."""
+    valid = dataset[[x, y, "Survived"]].dropna()
+    rng = np.random.default_rng(42)
+    x_vals = valid[x].to_numpy(dtype=float)
+    y_vals = valid[y].to_numpy(dtype=float)
+    if x_jitter:
+        x_vals = x_vals + rng.uniform(-x_jitter, x_jitter, size=len(x_vals))
+    if y_jitter:
+        y_vals = y_vals + rng.uniform(-y_jitter, y_jitter, size=len(y_vals))
+
+    survived_mask = valid["Survived"].to_numpy() == 1
+    _, ax = plt.subplots(figsize=(10.5, 4.4), constrained_layout=True)
+
+    ax.scatter(
+        x_vals[~survived_mask],
+        y_vals[~survived_mask],
+        color=COLORS["perished"],
+        alpha=0.55,
+        s=34,
+        edgecolors="#FFFFFF",
+        linewidths=0.45,
+        label=SURVIVAL_LABELS[0],
+        zorder=2,
+    )
+    ax.scatter(
+        x_vals[survived_mask],
+        y_vals[survived_mask],
+        color=COLORS["survived"],
+        alpha=0.82,
+        s=38,
+        edgecolors="#FFFFFF",
+        linewidths=0.45,
+        label=SURVIVAL_LABELS[1],
+        zorder=3,
+    )
+
+    if x_jitter:
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+    if y_jitter:
+        ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+
+    ax.set_xlabel(f"{x} (jittered)" if x_jitter else x)
+    ax.set_ylabel(f"{y} (jittered)" if y_jitter else y)
+    ax.set_title(title or f"{x} vs. {y} by Survival Status", loc="left", pad=14)
+    ax.legend(
+        loc="lower right",
+        bbox_to_anchor=(1.0, 1.02),
+        ncol=2,
+        markerscale=1.15,
+        handletextpad=0.4,
+    )
+    style_ax(ax, grid_axis="both")
+
+
+def plot_train_test_boxplot(
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    x: str,
+    y: str,
+    *,
+    order: Sequence[object] | None = None,
+    labels: Mapping[Any, str] | None = None,
+) -> None:
+    """Compare grouped boxplots across Train and Test sets on a shared y-axis."""
+    cats = (
+        list(order)
+        if order is not None
+        else sorted(set(train[x].dropna().unique()) | set(test[x].dropna().unique()))
+    )
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.2), sharey=True, constrained_layout=True)
+    common_kws = {
+        "order": cats,
+        "width": 0.52,
+        "linewidth": 1.0,
+        "saturation": 1.0,
+        "boxprops": {"alpha": 0.78, "edgecolor": COLORS["slate"]},
+        "medianprops": {"color": COLORS["ink"], "linewidth": 1.8},
+        "whiskerprops": {"color": COLORS["slate"], "linewidth": 1.0},
+        "capprops": {"color": COLORS["slate"], "linewidth": 1.0},
+        "flierprops": {
+            "marker": "o",
+            "markersize": 3.5,
+            "markerfacecolor": COLORS["muted"],
+            "markeredgecolor": "none",
+            "alpha": 0.45,
+        },
+    }
+
+    for ax, split_df, split_name, color in [
+        (ax1, train, "Train Set", COLORS["train_soft"]),
+        (ax2, test, "Test Set", COLORS["test_soft"]),
+    ]:
+        sns.boxplot(data=split_df, x=x, y=y, ax=ax, color=color, **common_kws)
+        if labels is not None:
+            ax.set_xticks(range(len(cats)))
+            ax.set_xticklabels([labels.get(c, str(c)) for c in cats])
+        ax.set_title(split_name, loc="left")
+        ax.set_xlabel(x)
+        style_ax(ax, grid_axis="y")
+
+    ax1.set_ylabel(y)
+    ax2.set_ylabel("")
+    fig.suptitle(f"{y} by {x}: Train vs. Test", x=0.01, ha="left")
+
+
+def plot_categorical_split(
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    feature: str,
+    *,
+    order: Sequence[object],
+    labels: Mapping[Any, str] | None = None,
+) -> None:
+    """Compare categorical feature proportions across Train and Test sets."""
+    train_counts = train[feature].value_counts().reindex(order, fill_value=0)
+    test_counts = test[feature].value_counts().reindex(order, fill_value=0)
+    train_props = train_counts / train_counts.sum()
+    test_props = test_counts / test_counts.sum()
+    xmax = float(max(train_props.max(), test_props.max())) * 1.32
+
+    display_labels = [labels.get(c, str(c)) if labels else str(c) for c in order]
+    y_pos = np.arange(len(order))
+
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(11.5, 3.4), sharex=True, sharey=True, constrained_layout=True
+    )
+    for ax, counts, props, split_name, color in [
+        (ax1, train_counts, train_props, "Train Set", COLORS["train"]),
+        (ax2, test_counts, test_props, "Test Set", COLORS["test"]),
+    ]:
+        ax.barh(
+            y_pos,
+            props.to_numpy(),
+            height=0.54,
+            color=color,
+            alpha=0.86,
+            edgecolor="#FFFFFF",
+            linewidth=0.8,
+        )
+        for y_idx, (cnt, pct) in enumerate(zip(counts.to_numpy(), props.to_numpy(), strict=True)):
+            ax.text(
+                pct + xmax * 0.02,
+                y_idx,
+                f"{int(cnt):,} ({pct:.1%})",
+                ha="left",
+                va="center",
+                fontsize=9,
+                color=COLORS["slate"],
+            )
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(display_labels)
+        ax.set_xlim(0, xmax)
+        ax.xaxis.set_major_formatter(PercentFormatter(xmax=1))
+        ax.set_xlabel("Share of passengers")
+        ax.set_title(f"{split_name} (n = {int(counts.sum()):,})", loc="left")
+        style_ax(ax, grid_axis="x")
+
+    ax1.invert_yaxis()
+    fig.suptitle(f"{feature} Distribution: Train vs. Test", x=0.01, ha="left")
+
+
+X_TICK_LABELS: dict[str, Mapping[Any, str]] = {
+    "Embarked": EMBARKED_LABELS,
+    "Sex": SEX_LABELS,
+    "Pclass": PCLASS_LABELS,
+}
+
+
+def plot_stacked_proportion(
+    dataset: pd.DataFrame,
+    variable: str,
+    stack_col: str,
+    categories: Sequence[object],
+    palette: Mapping[Any, str],
+    *,
+    category_labels: Mapping[Any, str] | None = None,
+    split: str = "",
+) -> None:
+    """Plot a 100% stacked composition bar chart with direct segment labels and sample sizes."""
+    valid = dataset[[variable, stack_col]].dropna()
+    props = pd.crosstab(valid[variable], valid[stack_col], normalize="index").reindex(
+        columns=list(categories), fill_value=0.0
+    )
+    counts = valid.groupby(variable, observed=False)[stack_col].count().reindex(props.index)
+    x_pos = np.arange(len(props))
+    bottom = np.zeros(len(props), dtype=float)
+    bar_width = 0.44 if len(props) <= 2 else (0.52 if len(props) == 3 else 0.6)
+
+    _, ax = plt.subplots(figsize=(10.5, 4.1), constrained_layout=True)
+    for cat in categories:
+        vals = props[cat].to_numpy(dtype=float)
+        color = palette[cat]
+        label = category_labels[cat] if category_labels and cat in category_labels else str(cat)
+        ax.bar(
+            x_pos,
+            vals,
+            bottom=bottom,
+            width=bar_width,
+            color=color,
+            edgecolor="#FFFFFF",
+            linewidth=1.4,
+            label=label,
+        )
+        text_color = _contrast_text_color(color)
+        for idx, (b_val, seg) in enumerate(zip(bottom, vals, strict=True)):
+            if seg >= 0.08:
+                ax.text(
+                    idx,
+                    b_val + seg / 2,
+                    f"{seg:.0%}",
+                    ha="center",
+                    va="center",
+                    fontsize=8.5,
+                    fontweight="semibold",
+                    color=text_color,
+                )
+        bottom = bottom + vals
+
+    x_labels = X_TICK_LABELS.get(variable)
+    tick_labels = [
+        f"{x_labels[val] if x_labels and val in x_labels else val}\n(n={int(counts.loc[val]):,})"
+        for val in props.index
+    ]
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(tick_labels)
+    ax.set_ylim(0, 1.02)
+    ax.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    ax.yaxis.set_major_formatter(PercentFormatter(xmax=1))
+    ax.set_xlabel(variable)
+    ax.set_ylabel("Share of passengers")
+    suffix = f" ({split})" if split else ""
+    ax.set_title(f"{stack_col} Composition by {variable}{suffix}", loc="left", pad=14)
+    ax.legend(
+        loc="lower right",
+        bbox_to_anchor=(1.0, 1.02),
+        ncol=len(categories),
+        handlelength=1.1,
+        columnspacing=1.1,
+    )
+    style_ax(ax, grid_axis="y")
 
 # %% [markdown]
 # ### 3.3 Meet the data
@@ -241,25 +916,69 @@ test_df.describe(include="all")
 # Let's have a quick look at missing data on both sets.
 
 # %%
-def plot_missing_values(dataset):
-    """Plot the proportion of missing values per feature of a dataset.
+def plot_missing_values(dataset: pd.DataFrame, *, split: str = "") -> None:
+    """Plot the proportion of missing vs. present values per feature of a dataset.
 
     :param dataset: pandas DataFrame
+    :param split: optional split label for the title (e.g. "Train Set")
     """
-    missing_data_percent = [x / len(dataset) for x in dataset.isna().sum()]
-    data_percent = [1 - x for x in missing_data_percent]
+    missing_pct = dataset.isna().mean().to_numpy(dtype=float)
+    present_pct = 1.0 - missing_pct
+    columns = dataset.columns.to_numpy()
+    x_pos = np.arange(len(columns))
 
-    _, axs = plt.subplots(1, 1, figsize=(18, 4))
-    plt.bar(dataset.columns.to_numpy(), data_percent, color="#84B044", linewidth=0)
-    plt.bar(
-        dataset.columns.to_numpy(),
-        missing_data_percent,
-        bottom=data_percent,
-        color="#E76C5D",
+    _, ax = plt.subplots(figsize=(11.5, 4.0), constrained_layout=True)
+    ax.bar(
+        x_pos,
+        missing_pct,
+        width=0.62,
+        color=COLORS["missing"],
         linewidth=0,
+        label="Missing",
+    )
+    ax.bar(
+        x_pos,
+        present_pct,
+        bottom=missing_pct,
+        width=0.62,
+        color=COLORS["present"],
+        linewidth=0,
+        label="Present",
     )
 
-    axs.yaxis.set_major_formatter(PercentFormatter(xmax=1))
+    for idx, pct in enumerate(missing_pct):
+        if pct > 0:
+            ax.text(
+                idx,
+                min(pct + 0.03, 0.94),
+                f"{pct:.1%}",
+                ha="center",
+                va="bottom",
+                fontsize=8.8,
+                fontweight="semibold",
+                color=COLORS["missing"],
+            )
+
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(columns)
+    ax.set_ylim(0, 1.05)
+    ax.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    ax.yaxis.set_major_formatter(PercentFormatter(xmax=1))
+    ax.set_ylabel("Share of rows")
+    suffix = f" - {split}" if split else ""
+    ax.set_title(
+        f"Missing Data by Feature{suffix} (n = {len(dataset):,})",
+        loc="left",
+        pad=14,
+    )
+    ax.legend(
+        loc="lower right",
+        bbox_to_anchor=(1.0, 1.02),
+        ncol=2,
+        handlelength=1.1,
+        columnspacing=1.1,
+    )
+    style_ax(ax, grid_axis="y")
 
 
 # %% [markdown]
@@ -269,7 +988,7 @@ def plot_missing_values(dataset):
 train_df.isna().sum().to_frame("Missing values").transpose()
 
 # %%
-plot_missing_values(train_df)
+plot_missing_values(train_df, split="Train Set")
 
 # %% [markdown]
 # #### Test set
@@ -278,7 +997,7 @@ plot_missing_values(train_df)
 test_df.isna().sum().to_frame("Missing values").transpose()
 
 # %%
-plot_missing_values(test_df)
+plot_missing_values(test_df, split="Test Set")
 
 # %% [markdown]
 # `Age` and `Cabin` have quite a lot of missing values in both datasets, we will have to deal with those later.
@@ -294,52 +1013,46 @@ plot_missing_values(test_df)
 # It means that variables show a strong linear correlation if the absolute value of the coefficient is close to one.
 
 # %%
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 6))
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.8), constrained_layout=True)
 
 corr_train = train_df[["Age", "Fare", "Parch", "SibSp", "Survived"]].corr()
 corr_test = test_df[["Age", "Fare", "Parch", "SibSp"]].corr()
 
-# Generate masks for the upper triangles
-mask_train = np.zeros_like(corr_train, dtype=bool)
-mask_train[np.triu_indices_from(mask_train)] = True
+# Slice off the empty diagonal row/column for crisp lower-triangle matrices
+corr_train_lower = corr_train.iloc[1:, :-1]
+corr_test_lower = corr_test.iloc[1:, :-1]
+mask_train = np.triu(np.ones_like(corr_train_lower, dtype=bool), k=1)
+mask_test = np.triu(np.ones_like(corr_test_lower, dtype=bool), k=1)
 
-mask_test = np.zeros_like(corr_test, dtype=bool)
-mask_test[np.triu_indices_from(mask_test)] = True
+# Modern blue-to-coral diverging colormap on a shared symmetric scale
+cmap = sns.diverging_palette(225, 12, s=82, l=52, as_cmap=True)
+heatmap_kws = {
+    "cmap": cmap,
+    "vmin": -0.5,
+    "vmax": 0.5,
+    "center": 0.0,
+    "square": True,
+    "linewidths": 2.5,
+    "linecolor": "#FFFFFF",
+    "annot": True,
+    "fmt": ".2f",
+    "annot_kws": {"size": 10.5, "weight": "semibold"},
+    "cbar_kws": {"shrink": 0.72, "aspect": 22, "pad": 0.04, "label": "Pearson r"},
+}
 
-# Generate a custom diverging colormap
-cmap = sns.diverging_palette(220, 10, as_cmap=True)
+sns.heatmap(corr_train_lower, ax=ax1, mask=mask_train, **heatmap_kws)
+ax1.set_title("Train Set", loc="left")
+ax1.tick_params(axis="y", rotation=0)
+if ax1.collections and ax1.collections[0].colorbar is not None:
+    ax1.collections[0].colorbar.outline.set_visible(False)
 
-# Draw the train set heatmap with the mask and correct aspect ratio
-sns.heatmap(
-    corr_train,
-    ax=ax1,
-    mask=mask_train,
-    cmap=cmap,
-    vmax=0.5,
-    center=0,
-    square=True,
-    linewidths=0.5,
-    cbar_kws={"shrink": 0.5},
-    annot=True,
-    fmt=".2f",
-)
-ax1.set_title("Pearson's correlation matrix of train set")
+sns.heatmap(corr_test_lower, ax=ax2, mask=mask_test, **heatmap_kws)
+ax2.set_title("Test Set", loc="left")
+ax2.tick_params(axis="y", rotation=0)
+if ax2.collections and ax2.collections[0].colorbar is not None:
+    ax2.collections[0].colorbar.outline.set_visible(False)
 
-# Draw the test heatmap with the mask and correct aspect ratio
-sns.heatmap(
-    corr_test,
-    ax=ax2,
-    mask=mask_test,
-    cmap=cmap,
-    vmax=0.5,
-    center=0,
-    square=True,
-    linewidths=0.5,
-    cbar_kws={"shrink": 0.5},
-    annot=True,
-    fmt=".2f",
-)
-ax2.set_title("Pearson's correlation matrix of test set")
+fig.suptitle("Pearson Correlation Matrix - Raw Numerical Features", x=0.01, ha="left")
 
 # %% [markdown]
 # Three remarks:
@@ -411,8 +1124,7 @@ def JSD(P, Q, *, discrete=False, bins="fd", n_iter=1000, seed=42):
 
 # %%
 # Age vs Survived
-g = sns.FacetGrid(train_df, col="Survived", height=4, aspect=2)
-g = g.map(sns.histplot, "Age", kde=True, stat="density", color="#D66A84")
+plot_survival_distributions(train_df, "Age", bins=24)
 
 # %% [markdown]
 # Even though it just looks like sums of Gaussian distributions, we can clearly observe the impact of `Age` on `Survival` with *very young passengers* and *probably parents passengers* having more chance to survive. (remember that about 20% of the data is missing)
@@ -421,13 +1133,7 @@ g = g.map(sns.histplot, "Age", kde=True, stat="density", color="#D66A84")
 
 # %%
 # Train set vs Test set
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.histplot(train_df["Age"].dropna(), ax=ax1, kde=True, stat="density", color="#D66A84")
-ax1.set_title("Train set")
-
-sns.histplot(test_df["Age"].dropna(), ax=ax2, kde=True, stat="density", color="#D66A84")
-ax2.set_title("Test set")
+plot_train_test_dist(train_df, test_df, "Age", bins=24)
 
 # %% [markdown]
 # Passengers aged 20-30 make up **41.9%** of known test-set ages and have a **35.5%** training survival rate (close to the 38.4% overall baseline), so `Age` alone offers limited linear separation outside young children.
@@ -447,21 +1153,46 @@ print("Standard deviation:", np.std(age_jsd))
 
 # %%
 # Fare vs Survived
-g = sns.FacetGrid(train_df, col="Survived", height=4, aspect=2)
-g = g.map(sns.histplot, "Fare", kde=True, stat="density", color="#25627D")
+plot_survival_distributions(train_df, "Fare", bins=30)
 
 # %%
-_, ax = plt.subplots(figsize=(18, 4))
+_, ax = plt.subplots(figsize=(11, 4.0), constrained_layout=True)
 
 sns.histplot(
     train_df["Fare"],
     ax=ax,
+    bins=35,
     kde=True,
     stat="density",
-    color="#25627D",
-    label=f"Skewness : {train_df['Fare'].skew():.2f}",
+    color=COLORS["train"],
+    alpha=0.35,
+    edgecolor="#FFFFFF",
+    linewidth=0.7,
+    line_kws={"linewidth": 2.2, "color": COLORS["train"]},
 )
-ax.legend(loc="best")
+fare_med = float(train_df["Fare"].median())
+ax.axvline(fare_med, color=COLORS["train"], linestyle="--", linewidth=1.2, alpha=0.9)
+ax.text(
+    0.98,
+    0.92,
+    f"Skewness = {train_df['Fare'].skew():.2f}\nMedian = {fare_med:.2f}",
+    transform=ax.transAxes,
+    ha="right",
+    va="top",
+    fontsize=9.5,
+    fontweight="medium",
+    color=COLORS["ink"],
+    bbox={
+        "boxstyle": "round,pad=0.4",
+        "facecolor": COLORS["surface"],
+        "edgecolor": COLORS["grid"],
+        "linewidth": 0.9,
+    },
+)
+ax.set_xlabel("Fare")
+ax.set_ylabel("Density")
+ax.set_title("Raw Fare Distribution (Train Set)", loc="left")
+style_ax(ax, grid_axis="y")
 
 # %% [markdown]
 # The `Fare` feature is right-skewed, if we want to make discriminant bins we'll have to address this concern later.
@@ -474,13 +1205,7 @@ ax.legend(loc="best")
 
 # %%
 # Train set vs Test set
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.histplot(train_df["Fare"].dropna(), ax=ax1, kde=True, stat="density", color="#25627D")
-ax1.set_title("Train set")
-
-sns.histplot(test_df["Fare"].dropna(), ax=ax2, kde=True, stat="density", color="#25627D")
-ax2.set_title("Test set")
+plot_train_test_dist(train_df, test_df, "Fare", bins=30)
 
 # %% [markdown]
 # `Fare` looks almost evenly distributed between the train set and the test set.
@@ -499,22 +1224,8 @@ print("Standard deviation:", np.std(fare_jsd))
 # #### Parch
 
 # %%
-palette6 = ["#F6B5A4", "#EB7590", "#C8488A", "#872E93", "#581D7F", "#3A1353"]
 # Parch vs Survived
-g = sns.catplot(
-    x="Parch",
-    y="Survived",
-    hue="Parch",
-    legend=False,
-    saturation=5,
-    height=4,
-    aspect=4,
-    data=train_df,
-    kind="bar",
-    palette=sns.blend_palette(palette6, n_colors=train_df["Parch"].nunique()),
-)
-g.despine(left=True)
-g = g.set_ylabels("Survival probability")
+plot_survival_rate(train_df, "Parch")
 
 # %% [markdown]
 # At first glance, passengers with a small family aboard (`Parch` = 1 or 2) had higher survival rates than solo travelers, though `Parch` = 3 and 5 have wide 95% confidence intervals due to tiny sample sizes ($n = 5$ each).
@@ -523,13 +1234,7 @@ g = g.set_ylabels("Survival probability")
 
 # %%
 # Train set vs Test set
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.histplot(train_df["Parch"], ax=ax1, kde=True, stat="density", color="#84B044")
-ax1.set_title("Train set")
-
-sns.histplot(test_df["Parch"], ax=ax2, kde=True, stat="density", color="#84B044")
-ax2.set_title("Test set")
+plot_train_test_dist(train_df, test_df, "Parch", discrete=True)
 
 # %% [markdown]
 # `Parch` is closely aligned in overall marginal distribution between both sets (with minor differences only in rare large-family counts such as `Parch = 9` in the test set).
@@ -548,22 +1253,8 @@ print("Standard deviation:", np.std(parch_jsd))
 # #### SibSp
 
 # %%
-palette7 = ["#F7BBA6", "#ED8495", "#E05286", "#A73B8F", "#6F2597", "#511B75", "#37114E"]
 # SibSp feature vs Survived
-g = sns.catplot(
-    x="SibSp",
-    y="Survived",
-    hue="SibSp",
-    legend=False,
-    saturation=5,
-    height=4,
-    aspect=4,
-    data=train_df,
-    kind="bar",
-    palette=sns.blend_palette(palette7, n_colors=train_df["SibSp"].nunique()),
-)
-g.despine(left=True)
-g = g.set_ylabels("Survival probability")
+plot_survival_rate(train_df, "SibSp")
 
 # %% [markdown]
 # Passengers traveling with **1 or 2** siblings/spouses (`53.6%` and `46.4%` survival) had a higher chance of survival than solo travelers (`SibSp = 0`, `34.5%`) or larger families (`SibSp >= 3`, $\le 25\%$).
@@ -572,13 +1263,7 @@ g = g.set_ylabels("Survival probability")
 
 # %%
 # Train set vs Test set
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.histplot(train_df["SibSp"], ax=ax1, kde=True, stat="density", color="#E76C5D")
-ax1.set_title("Train set")
-
-sns.histplot(test_df["SibSp"], ax=ax2, kde=True, stat="density", color="#E76C5D")
-ax2.set_title("Test set")
+plot_train_test_dist(train_df, test_df, "SibSp", discrete=True)
 
 # %% [markdown]
 # `SibSp` is likewise very closely distributed between the train set and the test set.
@@ -598,14 +1283,10 @@ print("Standard deviation:", np.std(sibsp_jsd))
 # By looking at the JS divergence, we can tell how the distributions of individual features differ: continuous `Fare` and `Age` exhibit higher train-test divergence than discrete `Parch` and `SibSp`. Keep in mind that some sampling divergence is expected on finite splits.
 
 # %%
-palette4 = ["#F19A9B", "#D54D88", "#7B2A95", "#461765"]
-_, ax = plt.subplots(figsize=(18, 4))
-jsd = pd.DataFrame(
-    np.column_stack([age_jsd, fare_jsd, parch_jsd, sibsp_jsd]),
-    columns=["Age", "Fare", "Parch", "SibSp"],
+plot_jsd_comparison(
+    {"Age": age_jsd, "Fare": fare_jsd, "Parch": parch_jsd, "SibSp": sibsp_jsd},
+    title="Bootstrap Jensen-Shannon Divergence: Numerical Features",
 )
-sns.boxplot(data=jsd, ax=ax, orient="h", linewidth=1, saturation=5, palette=palette4)
-ax.set_title("Jensen-Shannon divergences of numerical features")
 
 # %% [markdown]
 # ### Bivariate analysis
@@ -614,19 +1295,39 @@ ax.set_title("Jensen-Shannon divergences of numerical features")
 # #### Age vs Fare
 
 # %%
-plt.figure(figsize=(18, 4))
-plt.scatter(train_df["Age"], train_df["Fare"], c=train_df["Survived"].to_numpy(), cmap="cool")
-plt.xlabel("Age")
-plt.ylabel("Fare")
-plt.title("Age vs Fare")
+plot_bivariate_scatter(train_df, "Age", "Fare")
 
 # %%
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
+fig, (ax1, ax2) = plt.subplots(
+    1, 2, figsize=(11.5, 4.3), sharex=True, sharey=True, constrained_layout=True
+)
 
-sns.regplot(x="Age", y="Fare", ax=ax1, data=train_df)
-ax1.set_title("Train set")
-sns.regplot(x="Age", y="Fare", ax=ax2, data=test_df)
-ax2.set_title("Test set")
+sns.regplot(
+    x="Age",
+    y="Fare",
+    ax=ax1,
+    data=train_df,
+    color=COLORS["train"],
+    scatter_kws={"alpha": 0.42, "s": 28, "edgecolors": "#FFFFFF", "linewidths": 0.4},
+    line_kws={"linewidth": 2.2},
+)
+ax1.set_title(f"Train Set (r = {corr_train.loc['Age', 'Fare']:.2f})", loc="left")
+style_ax(ax1, grid_axis="both")
+
+sns.regplot(
+    x="Age",
+    y="Fare",
+    ax=ax2,
+    data=test_df,
+    color=COLORS["test"],
+    scatter_kws={"alpha": 0.42, "s": 28, "edgecolors": "#FFFFFF", "linewidths": 0.4},
+    line_kws={"linewidth": 2.2},
+)
+ax2.set_title(f"Test Set (r = {corr_test.loc['Age', 'Fare']:.2f})", loc="left")
+ax2.set_ylabel("")
+style_ax(ax2, grid_axis="both")
+
+fig.suptitle("Age vs. Fare Linear Trend: Train vs. Test", x=0.01, ha="left")
 
 # %%
 print("PCC for the train set: ", corr_train["Age"]["Fare"])
@@ -639,49 +1340,10 @@ print("PCC for the test set: ", corr_test["Age"]["Fare"])
 # #### Age vs Parch
 
 # %%
-plt.figure(figsize=(18, 4))
-plt.scatter(train_df["Age"], train_df["Parch"], c=train_df["Survived"].to_numpy(), cmap="cool")
-plt.xlabel("Age")
-plt.ylabel("Parch")
-plt.title("Age vs Parch")
+plot_bivariate_scatter(train_df, "Age", "Parch", y_jitter=0.12)
 
 # %%
-palette8 = [
-    "#F8C1A8",
-    "#EF9198",
-    "#E8608A",
-    "#C0458A",
-    "#8F3192",
-    "#63218F",
-    "#4B186C",
-    "#33104A",
-]
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.boxplot(
-    y="Age",
-    x="Parch",
-    hue="Parch",
-    legend=False,
-    ax=ax1,
-    data=train_df,
-    linewidth=1,
-    saturation=5,
-    palette=sns.blend_palette(palette7, n_colors=train_df["Parch"].nunique()),
-)
-ax1.set_title("Train set")
-sns.boxplot(
-    y="Age",
-    x="Parch",
-    hue="Parch",
-    legend=False,
-    ax=ax2,
-    data=test_df,
-    linewidth=1,
-    saturation=5,
-    palette=sns.blend_palette(palette8, n_colors=test_df["Parch"].nunique()),
-)
-ax2.set_title("Test set")
+plot_train_test_boxplot(train_df, test_df, "Parch", "Age")
 
 # %%
 print("PCC for the train set: ", corr_train["Age"]["Parch"])
@@ -694,39 +1356,10 @@ print("PCC for the test set: ", corr_test["Age"]["Parch"])
 # #### Fare vs Parch
 
 # %%
-plt.figure(figsize=(18, 4))
-plt.scatter(train_df["Fare"], train_df["Parch"], c=train_df["Survived"].to_numpy(), cmap="cool")
-plt.xlabel("Fare")
-plt.ylabel("Parch")
-plt.title("Fare vs Parch")
+plot_bivariate_scatter(train_df, "Fare", "Parch", y_jitter=0.12)
 
 # %%
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.boxplot(
-    y="Fare",
-    x="Parch",
-    hue="Parch",
-    legend=False,
-    ax=ax1,
-    data=train_df,
-    linewidth=1,
-    saturation=5,
-    palette=sns.blend_palette(palette7, n_colors=train_df["Parch"].nunique()),
-)
-ax1.set_title("Train set")
-sns.boxplot(
-    y="Fare",
-    x="Parch",
-    hue="Parch",
-    legend=False,
-    ax=ax2,
-    data=test_df,
-    linewidth=1,
-    saturation=5,
-    palette=sns.blend_palette(palette8, n_colors=test_df["Parch"].nunique()),
-)
-ax2.set_title("Test set")
+plot_train_test_boxplot(train_df, test_df, "Parch", "Fare")
 
 # %%
 print("PCC for the train set: ", corr_train["Fare"]["Parch"])
@@ -739,39 +1372,10 @@ print("PCC for the test set: ", corr_test["Fare"]["Parch"])
 # #### Fare vs SibSp
 
 # %%
-plt.figure(figsize=(18, 4))
-plt.scatter(train_df["Fare"], train_df["SibSp"], c=train_df["Survived"].to_numpy(), cmap="cool")
-plt.xlabel("Fare")
-plt.ylabel("SibSp")
-plt.title("Fare vs SibSp")
+plot_bivariate_scatter(train_df, "Fare", "SibSp", y_jitter=0.12)
 
 # %%
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.boxplot(
-    y="Fare",
-    x="SibSp",
-    hue="SibSp",
-    legend=False,
-    ax=ax1,
-    data=train_df,
-    linewidth=1,
-    saturation=5,
-    palette=sns.blend_palette(palette7, n_colors=train_df["SibSp"].nunique()),
-)
-ax1.set_title("Train set")
-sns.boxplot(
-    y="Fare",
-    x="SibSp",
-    hue="SibSp",
-    legend=False,
-    ax=ax2,
-    data=test_df,
-    linewidth=1,
-    saturation=5,
-    palette=sns.blend_palette(palette8, n_colors=test_df["SibSp"].nunique()),
-)
-ax2.set_title("Test set")
+plot_train_test_boxplot(train_df, test_df, "SibSp", "Fare")
 
 # %%
 print("PCC for the train set: ", corr_train["Fare"]["SibSp"])
@@ -784,39 +1388,10 @@ print("PCC for the test set: ", corr_test["Fare"]["SibSp"])
 # #### Parch vs SibSp
 
 # %%
-plt.figure(figsize=(18, 4))
-plt.scatter(train_df["Parch"], train_df["SibSp"], c=train_df["Survived"].to_numpy(), cmap="cool")
-plt.xlabel("Parch")
-plt.ylabel("SibSp")
-plt.title("Parch vs SibSp")
+plot_bivariate_scatter(train_df, "Parch", "SibSp", x_jitter=0.14, y_jitter=0.14)
 
 # %%
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.boxplot(
-    y="Parch",
-    x="SibSp",
-    hue="SibSp",
-    legend=False,
-    ax=ax1,
-    data=train_df,
-    linewidth=1,
-    saturation=5,
-    palette=sns.blend_palette(palette7, n_colors=train_df["SibSp"].nunique()),
-)
-ax1.set_title("Train set")
-sns.boxplot(
-    y="Parch",
-    x="SibSp",
-    hue="SibSp",
-    legend=False,
-    ax=ax2,
-    data=test_df,
-    linewidth=1,
-    saturation=5,
-    palette=sns.blend_palette(palette8, n_colors=test_df["SibSp"].nunique()),
-)
-ax2.set_title("Test set")
+plot_train_test_boxplot(train_df, test_df, "SibSp", "Parch")
 
 # %%
 print("PCC for the train set: ", corr_train["Parch"]["SibSp"])
@@ -835,35 +1410,15 @@ print("PCC for the test set: ", corr_test["Parch"]["SibSp"])
 # #### Embarked
 
 # %%
-palette3 = ["#EE8695", "#A73B8F", "#501B73"]
 # Embarked feature vs Survived
-g = sns.catplot(
-    x="Embarked",
-    y="Survived",
-    hue="Embarked",
-    legend=False,
-    saturation=5,
-    height=4,
-    aspect=4,
-    data=train_df,
-    kind="bar",
-    palette=palette3,
-)
-g.despine(left=True)
-g = g.set_ylabels("Survival probability")
+plot_survival_rate(train_df, "Embarked", order=["S", "C", "Q"], labels=EMBARKED_LABELS)
 
 # %% [markdown]
 # It's curious how an embarkment has an influence on `Survival`, this must be related to another feature and we'll dive in with bivariate analysis.
 
 # %%
 # Train set vs Test set
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-train_df["Embarked"].value_counts().plot(kind="barh", ax=ax1)
-ax1.set_title("Train set")
-
-test_df["Embarked"].value_counts().plot(kind="barh", ax=ax2)
-ax2.set_title("Test set")
+plot_categorical_split(train_df, test_df, "Embarked", order=["S", "C", "Q"], labels=EMBARKED_LABELS)
 
 # %% [markdown]
 # Quite similar distributions between the train set and the test set as we can see.
@@ -875,32 +1430,12 @@ ax2.set_title("Test set")
 # Everyone watched *Titanic*, we all know that women were more likely to survive this disaster.
 
 # %%
-palette2 = ["#EE8695", "#A73B8F"]
 # Sex feature vs Survived
-g = sns.catplot(
-    x="Sex",
-    y="Survived",
-    hue="Sex",
-    legend=False,
-    saturation=5,
-    height=4,
-    aspect=4,
-    data=train_df,
-    kind="bar",
-    palette=palette2,
-)
-g.despine(left=True)
-g = g.set_ylabels("Survival probability")
+plot_survival_rate(train_df, "Sex", order=["male", "female"], labels=SEX_LABELS)
 
 # %%
 # Train set vs Test set
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-train_df["Sex"].value_counts().plot(kind="barh", ax=ax1)
-ax1.set_title("Train set")
-
-test_df["Sex"].value_counts().plot(kind="barh", ax=ax2)
-ax2.set_title("Test set")
+plot_categorical_split(train_df, test_df, "Sex", order=["male", "female"], labels=SEX_LABELS)
 
 # %% [markdown]
 # Quite similar distributions between the train set and the test set as we can see.
@@ -912,33 +1447,14 @@ ax2.set_title("Test set")
 
 # %%
 # Pclass feature vs Survived
-g = sns.catplot(
-    x="Pclass",
-    y="Survived",
-    hue="Pclass",
-    legend=False,
-    saturation=5,
-    height=4,
-    aspect=4,
-    data=train_df,
-    kind="bar",
-    palette=palette3,
-)
-g.despine(left=True)
-g = g.set_ylabels("Survival probability")
+plot_survival_rate(train_df, "Pclass", order=[1, 2, 3], labels=PCLASS_LABELS)
 
 # %% [markdown]
 # Wealthier passengers had more influence on the Titanic, it appears that they were more likely to find a place on a lifeboat.
 
 # %%
 # Train set vs Test set
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-train_df["Pclass"].value_counts().plot(kind="barh", ax=ax1)
-ax1.set_title("Train set")
-
-test_df["Pclass"].value_counts().plot(kind="barh", ax=ax2)
-ax2.set_title("Test set")
+plot_categorical_split(train_df, test_df, "Pclass", order=[1, 2, 3], labels=PCLASS_LABELS)
 
 # %% [markdown]
 # Quite similar distributions between the train set and the test set as we can see.
@@ -1035,36 +1551,9 @@ def chisq(dataset, c1, c2):
 # #### Embarked vs Age
 
 # %%
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.boxplot(
-    y="Age",
-    x="Embarked",
-    hue="Embarked",
-    hue_order=["S", "C", "Q"],
-    legend=False,
-    ax=ax1,
-    data=train_df,
-    linewidth=1,
-    saturation=5,
-    order=["S", "C", "Q"],
-    palette=palette3,
+plot_train_test_boxplot(
+    train_df, test_df, "Embarked", "Age", order=["S", "C", "Q"], labels=EMBARKED_LABELS
 )
-ax1.set_title("Train set")
-sns.boxplot(
-    y="Age",
-    x="Embarked",
-    hue="Embarked",
-    hue_order=["S", "C", "Q"],
-    legend=False,
-    ax=ax2,
-    data=test_df,
-    linewidth=1,
-    saturation=5,
-    order=["S", "C", "Q"],
-    palette=palette3,
-)
-ax2.set_title("Test set")
 
 # %%
 train_esq_sm = compute_anova(train_df, "Embarked", "Age")
@@ -1084,36 +1573,9 @@ print("ANOVA 1-way for the test set: ", test_esq_sm)
 # #### Embarked vs Fare
 
 # %%
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.boxplot(
-    y="Fare",
-    x="Embarked",
-    hue="Embarked",
-    hue_order=["S", "C", "Q"],
-    legend=False,
-    ax=ax1,
-    data=train_df,
-    linewidth=1,
-    saturation=5,
-    order=["S", "C", "Q"],
-    palette=palette3,
+plot_train_test_boxplot(
+    train_df, test_df, "Embarked", "Fare", order=["S", "C", "Q"], labels=EMBARKED_LABELS
 )
-ax1.set_title("Train set")
-sns.boxplot(
-    y="Fare",
-    x="Embarked",
-    hue="Embarked",
-    hue_order=["S", "C", "Q"],
-    legend=False,
-    ax=ax2,
-    data=test_df,
-    linewidth=1,
-    saturation=5,
-    order=["S", "C", "Q"],
-    palette=palette3,
-)
-ax2.set_title("Test set")
 
 # %%
 train_esq_sm = compute_anova(train_df, "Embarked", "Fare")
@@ -1135,42 +1597,36 @@ print("ANOVA 1-way for the test set: ", test_esq_sm)
 # Let's first write a quick function to plot the proportion of `Embarked` by another discrete variable.
 
 # %%
-def plot_embarked_variable(dataset, variable):
+def plot_embarked_variable(dataset: pd.DataFrame, variable: str, *, split: str = "") -> None:
     """Plot the proportion of Embarked values within each value of variable.
 
     :param dataset: pandas DataFrame
     :param variable: discrete variable on the x-axis
+    :param split: optional split label for the chart title
     """
-    props = pd.crosstab(dataset[variable], dataset["Embarked"], normalize="index").reindex(
-        columns=["S", "C", "Q"], fill_value=0.0
+    plot_stacked_proportion(
+        dataset,
+        variable,
+        "Embarked",
+        ["S", "C", "Q"],
+        EMBARKED_PALETTE,
+        category_labels=EMBARKED_LABELS,
+        split=split,
     )
-    x_pos = list(range(len(props)))
-    s_vals = props["S"].to_numpy()
-    c_vals = props["C"].to_numpy()
-    q_vals = props["Q"].to_numpy()
-
-    _, axs = plt.subplots(1, 1, figsize=(18, 4))
-    plt.bar(x_pos, s_vals, color="#08c299")
-    plt.bar(x_pos, c_vals, bottom=s_vals, linewidth=0, color="#97de95")
-    plt.bar(x_pos, q_vals, bottom=s_vals + c_vals, linewidth=0, color="#fce8aa")
-    plt.xticks(x_pos, [str(v) for v in props.index])
-    plt.title(f"Proportion of Embarked values by {variable}")
-    axs.legend(labels=["S", "C", "Q"])
-    axs.yaxis.set_major_formatter(PercentFormatter(xmax=1))
 
 
 # %% [markdown]
 # Train set:
 
 # %%
-plot_embarked_variable(train_df, "Parch")
+plot_embarked_variable(train_df, "Parch", split="Train Set")
 chisq(train_df, "Embarked", "Parch")
 
 # %% [markdown]
 # Test set:
 
 # %%
-plot_embarked_variable(test_df, "Parch")
+plot_embarked_variable(test_df, "Parch", split="Test Set")
 chisq(test_df, "Embarked", "Parch")
 
 # %% [markdown]
@@ -1181,14 +1637,14 @@ chisq(test_df, "Embarked", "Parch")
 # Train set:
 
 # %%
-plot_embarked_variable(train_df, "SibSp")
+plot_embarked_variable(train_df, "SibSp", split="Train Set")
 chisq(train_df, "Embarked", "SibSp")
 
 # %% [markdown]
 # Test set:
 
 # %%
-plot_embarked_variable(test_df, "SibSp")
+plot_embarked_variable(test_df, "SibSp", split="Test Set")
 chisq(test_df, "Embarked", "SibSp")
 
 # %% [markdown]
@@ -1199,14 +1655,14 @@ chisq(test_df, "Embarked", "SibSp")
 # Train set:
 
 # %%
-plot_embarked_variable(train_df, "Sex")
+plot_embarked_variable(train_df, "Sex", split="Train Set")
 chisq(train_df, "Embarked", "Sex")
 
 # %% [markdown]
 # Test set:
 
 # %%
-plot_embarked_variable(test_df, "Sex")
+plot_embarked_variable(test_df, "Sex", split="Test Set")
 chisq(test_df, "Embarked", "Sex")
 
 # %% [markdown]
@@ -1219,14 +1675,14 @@ chisq(test_df, "Embarked", "Sex")
 # Train set:
 
 # %%
-plot_embarked_variable(train_df, "Pclass")
+plot_embarked_variable(train_df, "Pclass", split="Train Set")
 chisq(train_df, "Embarked", "Pclass")
 
 # %% [markdown]
 # Test set:
 
 # %%
-plot_embarked_variable(test_df, "Pclass")
+plot_embarked_variable(test_df, "Pclass", split="Test Set")
 chisq(test_df, "Embarked", "Pclass")
 
 # %% [markdown]
@@ -1238,32 +1694,9 @@ chisq(test_df, "Embarked", "Pclass")
 # #### Sex vs Age
 
 # %%
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.boxplot(
-    y="Age",
-    x="Sex",
-    hue="Sex",
-    legend=False,
-    ax=ax1,
-    data=train_df,
-    linewidth=1,
-    saturation=5,
-    palette=palette2,
+plot_train_test_boxplot(
+    train_df, test_df, "Sex", "Age", order=["male", "female"], labels=SEX_LABELS
 )
-ax1.set_title("Train set")
-sns.boxplot(
-    y="Age",
-    x="Sex",
-    hue="Sex",
-    legend=False,
-    ax=ax2,
-    data=test_df,
-    linewidth=1,
-    saturation=5,
-    palette=palette2,
-)
-ax2.set_title("Test set")
 
 # %%
 train_esq_sm = compute_anova(train_df, "Sex", "Age")
@@ -1283,32 +1716,9 @@ print("ANOVA 1-way for the test set: ", test_esq_sm)
 # #### Sex vs Fare
 
 # %%
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.boxplot(
-    y="Fare",
-    x="Sex",
-    hue="Sex",
-    legend=False,
-    ax=ax1,
-    data=train_df,
-    linewidth=1,
-    saturation=5,
-    palette=palette2,
+plot_train_test_boxplot(
+    train_df, test_df, "Sex", "Fare", order=["male", "female"], labels=SEX_LABELS
 )
-ax1.set_title("Train set")
-sns.boxplot(
-    y="Fare",
-    x="Sex",
-    hue="Sex",
-    legend=False,
-    ax=ax2,
-    data=test_df,
-    linewidth=1,
-    saturation=5,
-    palette=palette2,
-)
-ax2.set_title("Test set")
 
 # %%
 train_esq_sm = compute_anova(train_df, "Sex", "Fare")
@@ -1330,40 +1740,36 @@ print("ANOVA 1-way for the test set: ", test_esq_sm)
 # Let's first write a quick function to plot the proportion of `Sex` by another discrete variable.
 
 # %%
-def plot_sex_variable(dataset, variable):
+def plot_sex_variable(dataset: pd.DataFrame, variable: str, *, split: str = "") -> None:
     """Plot the proportion of Sex values within each value of variable.
 
     :param dataset: pandas DataFrame
     :param variable: discrete variable on the x-axis
+    :param split: optional split label for the chart title
     """
-    props = pd.crosstab(dataset[variable], dataset["Sex"], normalize="index").reindex(
-        columns=["male", "female"], fill_value=0.0
+    plot_stacked_proportion(
+        dataset,
+        variable,
+        "Sex",
+        ["male", "female"],
+        SEX_PALETTE,
+        category_labels=SEX_LABELS,
+        split=split,
     )
-    x_pos = list(range(len(props)))
-    male_vals = props["male"].to_numpy()
-    female_vals = props["female"].to_numpy()
-
-    _, axs = plt.subplots(1, 1, figsize=(18, 4))
-    plt.bar(x_pos, male_vals, color="#ce2525")
-    plt.bar(x_pos, female_vals, bottom=male_vals, linewidth=0, color="#ff6600")
-    plt.xticks(x_pos, [str(v) for v in props.index])
-    plt.title(f"Proportion of Sex values by {variable}")
-    axs.legend(labels=["male", "female"])
-    axs.yaxis.set_major_formatter(PercentFormatter(xmax=1))
 
 
 # %% [markdown]
 # Train set:
 
 # %%
-plot_sex_variable(train_df, "Parch")
+plot_sex_variable(train_df, "Parch", split="Train Set")
 chisq(train_df, "Sex", "Parch")
 
 # %% [markdown]
 # Test set:
 
 # %%
-plot_sex_variable(test_df, "Parch")
+plot_sex_variable(test_df, "Parch", split="Test Set")
 chisq(test_df, "Sex", "Parch")
 
 # %% [markdown]
@@ -1374,14 +1780,14 @@ chisq(test_df, "Sex", "Parch")
 # Train set:
 
 # %%
-plot_sex_variable(train_df, "SibSp")
+plot_sex_variable(train_df, "SibSp", split="Train Set")
 chisq(train_df, "Sex", "SibSp")
 
 # %% [markdown]
 # Test set:
 
 # %%
-plot_sex_variable(test_df, "SibSp")
+plot_sex_variable(test_df, "SibSp", split="Test Set")
 chisq(test_df, "Sex", "SibSp")
 
 # %% [markdown]
@@ -1392,14 +1798,14 @@ chisq(test_df, "Sex", "SibSp")
 # Train set:
 
 # %%
-plot_sex_variable(train_df, "Pclass")
+plot_sex_variable(train_df, "Pclass", split="Train Set")
 chisq(train_df, "Sex", "Pclass")
 
 # %% [markdown]
 # Test set:
 
 # %%
-plot_sex_variable(test_df, "Pclass")
+plot_sex_variable(test_df, "Pclass", split="Test Set")
 chisq(test_df, "Sex", "Pclass")
 
 # %% [markdown]
@@ -1409,32 +1815,7 @@ chisq(test_df, "Sex", "Pclass")
 # #### Pclass vs Age
 
 # %%
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.boxplot(
-    y="Age",
-    x="Pclass",
-    hue="Pclass",
-    legend=False,
-    ax=ax1,
-    data=train_df,
-    linewidth=1,
-    saturation=5,
-    palette=palette3,
-)
-ax1.set_title("Train set")
-sns.boxplot(
-    y="Age",
-    x="Pclass",
-    hue="Pclass",
-    legend=False,
-    ax=ax2,
-    data=test_df,
-    linewidth=1,
-    saturation=5,
-    palette=palette3,
-)
-ax2.set_title("Test set")
+plot_train_test_boxplot(train_df, test_df, "Pclass", "Age", order=[1, 2, 3], labels=PCLASS_LABELS)
 
 # %%
 train_esq_sm = compute_anova(train_df, "Pclass", "Age")
@@ -1454,32 +1835,7 @@ print("ANOVA 1-way for the test set: ", test_esq_sm)
 # #### Pclass vs Fare
 
 # %%
-_, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 4))
-
-sns.boxplot(
-    y="Fare",
-    x="Pclass",
-    hue="Pclass",
-    legend=False,
-    ax=ax1,
-    data=train_df,
-    linewidth=1,
-    saturation=5,
-    palette=palette3,
-)
-ax1.set_title("Train set")
-sns.boxplot(
-    y="Fare",
-    x="Pclass",
-    hue="Pclass",
-    legend=False,
-    ax=ax2,
-    data=test_df,
-    linewidth=1,
-    saturation=5,
-    palette=palette3,
-)
-ax2.set_title("Test set")
+plot_train_test_boxplot(train_df, test_df, "Pclass", "Fare", order=[1, 2, 3], labels=PCLASS_LABELS)
 
 # %%
 train_esq_sm = compute_anova(train_df, "Pclass", "Fare")
@@ -1501,42 +1857,36 @@ print("ANOVA 1-way for the test set: ", test_esq_sm)
 # Let's first write a quick function to plot the proportion of `Pclass` by another discrete variable.
 
 # %%
-def plot_pclass_variable(dataset, variable):
+def plot_pclass_variable(dataset: pd.DataFrame, variable: str, *, split: str = "") -> None:
     """Plot the proportion of Pclass values within each value of variable.
 
     :param dataset: pandas DataFrame
     :param variable: discrete variable on the x-axis
+    :param split: optional split label for the chart title
     """
-    props = pd.crosstab(dataset[variable], dataset["Pclass"], normalize="index").reindex(
-        columns=[1, 2, 3], fill_value=0.0
+    plot_stacked_proportion(
+        dataset,
+        variable,
+        "Pclass",
+        [1, 2, 3],
+        PCLASS_PALETTE,
+        category_labels=PCLASS_LABELS,
+        split=split,
     )
-    x_pos = list(range(len(props)))
-    first_vals = props[1].to_numpy()
-    second_vals = props[2].to_numpy()
-    third_vals = props[3].to_numpy()
-
-    _, axs = plt.subplots(1, 1, figsize=(18, 4))
-    plt.bar(x_pos, first_vals, color="#264e86")
-    plt.bar(x_pos, second_vals, bottom=first_vals, linewidth=0, color="#0074e4")
-    plt.bar(x_pos, third_vals, bottom=first_vals + second_vals, linewidth=0, color="#74dbef")
-    plt.xticks(x_pos, [str(v) for v in props.index])
-    plt.title(f"Proportion of Pclass values by {variable}")
-    axs.legend(labels=["1", "2", "3"])
-    axs.yaxis.set_major_formatter(PercentFormatter(xmax=1))
 
 
 # %% [markdown]
 # Train set:
 
 # %%
-plot_pclass_variable(train_df, "Parch")
+plot_pclass_variable(train_df, "Parch", split="Train Set")
 chisq(train_df, "Pclass", "Parch")
 
 # %% [markdown]
 # Test set:
 
 # %%
-plot_pclass_variable(test_df, "Parch")
+plot_pclass_variable(test_df, "Parch", split="Test Set")
 chisq(test_df, "Pclass", "Parch")
 
 # %% [markdown]
@@ -1549,14 +1899,14 @@ chisq(test_df, "Pclass", "Parch")
 # Train set:
 
 # %%
-plot_pclass_variable(train_df, "SibSp")
+plot_pclass_variable(train_df, "SibSp", split="Train Set")
 chisq(train_df, "Pclass", "SibSp")
 
 # %% [markdown]
 # Test set:
 
 # %%
-plot_pclass_variable(test_df, "SibSp")
+plot_pclass_variable(test_df, "SibSp", split="Test Set")
 chisq(test_df, "Pclass", "SibSp")
 
 # %% [markdown]
@@ -1617,16 +1967,42 @@ test_df["Fare"] = test_df["Fare"].fillna(fare_median)
 train_df["Fare"] = train_df["Fare"].map(lambda x: np.log(x) if x > 0 else 0.0)
 test_df["Fare"] = test_df["Fare"].map(lambda x: np.log(x) if x > 0 else 0.0)
 
-_, ax = plt.subplots(figsize=(16, 4))
+_, ax = plt.subplots(figsize=(11, 4.0), constrained_layout=True)
 sns.histplot(
     train_df["Fare"],
     ax=ax,
+    bins=30,
     kde=True,
     stat="density",
-    color="#25627D",
-    label=f"Train skewness : {train_df['Fare'].skew():.2f}",
+    color=COLORS["train"],
+    alpha=0.35,
+    edgecolor="#FFFFFF",
+    linewidth=0.7,
+    line_kws={"linewidth": 2.2, "color": COLORS["train"]},
 )
-ax.legend(loc="best")
+log_fare_med = float(train_df["Fare"].median())
+ax.axvline(log_fare_med, color=COLORS["train"], linestyle="--", linewidth=1.2, alpha=0.9)
+ax.text(
+    0.98,
+    0.92,
+    f"Skewness = {train_df['Fare'].skew():.2f}\nMedian = {log_fare_med:.2f}",
+    transform=ax.transAxes,
+    ha="right",
+    va="top",
+    fontsize=9.5,
+    fontweight="medium",
+    color=COLORS["ink"],
+    bbox={
+        "boxstyle": "round,pad=0.4",
+        "facecolor": COLORS["surface"],
+        "edgecolor": COLORS["grid"],
+        "linewidth": 0.9,
+    },
+)
+ax.set_xlabel("log(Fare)")
+ax.set_ylabel("Density")
+ax.set_title("Log-Transformed Fare Distribution (Train Set)", loc="left")
+style_ax(ax, grid_axis="y")
 
 # %% [markdown]
 # #### Making Fare bins
@@ -1656,10 +2032,10 @@ print("Jensen-Shannon divergence of FareBin_Code:", np.mean(logfare_jsd))
 print("Standard deviation:", np.std(logfare_jsd))
 
 # %%
-_, ax = plt.subplots(figsize=(16, 4))
-jsd = pd.DataFrame(np.column_stack([fare_jsd, logfare_jsd]), columns=["Fare", "FareBin_Code"])
-sns.boxplot(data=jsd, ax=ax, orient="h", linewidth=1, saturation=5, palette=palette2)
-ax.set_title("Jensen-Shannon divergences of raw Fare and binned LogFare")
+plot_jsd_comparison(
+    {"Raw Fare": fare_jsd, "FareBin_Code": logfare_jsd},
+    title="Bootstrap Jensen-Shannon Divergence: Raw Fare vs. Binned LogFare",
+)
 
 # %% [markdown]
 # Great: binning log-transformed `Fare` **cuts train-test JSD by roughly an order of magnitude** (`~0.033` down to `~0.004` nats), making it a much more consistent feature across splits.
@@ -1741,13 +2117,10 @@ print("Jensen-Shannon divergence of Family_Size:", np.mean(fs_jsd))
 print("Standard deviation:", np.std(fs_jsd))
 
 # %%
-_, ax = plt.subplots(figsize=(16, 4))
-jsd = pd.DataFrame(
-    np.column_stack([parch_jsd, sibsp_jsd, fs_jsd]),
-    columns=["Parch", "SibSp", "Family_Size"],
+plot_jsd_comparison(
+    {"Parch": parch_jsd, "SibSp": sibsp_jsd, "Family_Size": fs_jsd},
+    title="Bootstrap Jensen-Shannon Divergence: Parch, SibSp, and Family_Size",
 )
-sns.boxplot(data=jsd, ax=ax, orient="h", linewidth=1, saturation=5, palette=palette3)
-ax.set_title("Jensen-Shannon divergences of Parch, SibSp and Family_Size")
 
 # %% [markdown]
 # Combining correlated `Parch` and `SibSp` into `Family_Size` preserves their low train-test divergence (`~0.006` nats) while reducing feature dimensionality.
@@ -1802,30 +2175,13 @@ train_df["Cabin"] = train_df["Cabin"].map(lambda x: x[0] if pd.notna(x) else "X"
 test_df["Cabin"] = test_df["Cabin"].map(lambda x: x[0] if pd.notna(x) else "X")
 
 # %%
-palette9 = [
-    "#F8C7AA",
-    "#F19B9C",
-    "#EA708E",
-    "#D54D88",
-    "#A73B8F",
-    "#7A2995",
-    "#5B1F84",
-    "#451764",
-    "#300F45",
-]
 cabin_order = ["A", "B", "C", "D", "E", "F", "G", "T", "X"]
-g = sns.catplot(
-    x="Cabin",
-    y="Survived",
-    hue="Cabin",
-    hue_order=cabin_order,
-    legend=False,
-    saturation=5,
-    aspect=2.5,
-    data=train_df,
-    kind="bar",
+plot_survival_rate(
+    train_df,
+    "Cabin",
     order=cabin_order,
-    palette=palette9,
+    labels={"X": "X (None)"},
+    title="Survival Rate by Cabin Deck",
 )
 
 # %% [markdown]
@@ -1879,10 +2235,69 @@ test_df = test_df.drop(columns=["Age"])
 # Let's compare `Sex`, `Pclass`, and `AgeBin_Code` by `Survived` on `train_df`.
 
 # %%
-# Histogram comparison of Sex, Pclass, and AgeBin_Code by Survival
-h = sns.FacetGrid(train_df, row="Sex", col="Pclass", hue="Survived")
-h.map(plt.hist, "AgeBin_Code", alpha=0.75)
-h.add_legend()
+# Stacked discrete comparison of Sex, Pclass, and AgeBin_Code by Survival
+age_bin_order = [0, 1, 2, 3, 4]
+sex_rows = [(0, "Male"), (1, "Female")]
+pclass_cols = [(1, "1st Class"), (2, "2nd Class"), (3, "3rd Class")]
+
+fig, axes = plt.subplots(
+    2, 3, figsize=(11.5, 6.2), sharex=True, sharey=True, constrained_layout=True
+)
+for row_idx, (sex_val, sex_name) in enumerate(sex_rows):
+    for col_idx, (pclass_val, pclass_name) in enumerate(pclass_cols):
+        ax = axes[row_idx, col_idx]
+        subset = train_df[(train_df["Sex"] == sex_val) & (train_df["Pclass"] == pclass_val)]
+        perished = (
+            subset.loc[subset["Survived"] == 0, "AgeBin_Code"]
+            .value_counts()
+            .reindex(age_bin_order, fill_value=0)
+            .to_numpy()
+        )
+        survived = (
+            subset.loc[subset["Survived"] == 1, "AgeBin_Code"]
+            .value_counts()
+            .reindex(age_bin_order, fill_value=0)
+            .to_numpy()
+        )
+        ax.bar(
+            age_bin_order,
+            perished,
+            width=0.66,
+            color=COLORS["perished"],
+            edgecolor="#FFFFFF",
+            linewidth=0.8,
+            label=SURVIVAL_LABELS[0],
+        )
+        ax.bar(
+            age_bin_order,
+            survived,
+            bottom=perished,
+            width=0.66,
+            color=COLORS["survived"],
+            edgecolor="#FFFFFF",
+            linewidth=0.8,
+            label=SURVIVAL_LABELS[1],
+        )
+        ax.set_xticks(age_bin_order)
+        ax.set_title(f"{sex_name} | {pclass_name} (n = {len(subset):,})", loc="left", fontsize=10.5)
+        if row_idx == 1:
+            ax.set_xlabel("Age quintile (AgeBin_Code)")
+        if col_idx == 0:
+            ax.set_ylabel("Passengers")
+        style_ax(ax, grid_axis="y")
+
+fig.legend(
+    handles=[
+        Patch(facecolor=COLORS["perished"], label=SURVIVAL_LABELS[0]),
+        Patch(facecolor=COLORS["survived"], label=SURVIVAL_LABELS[1]),
+    ],
+    loc="upper right",
+    bbox_to_anchor=(0.99, 1.01),
+    ncol=2,
+    frameon=False,
+    handlelength=1.1,
+)
+fig.suptitle("Passenger Survival by Sex, Class, and Age Quintile", x=0.01, ha="left")
 
 # %% [markdown]
 # ### A glance at our dataset
@@ -1946,21 +2361,54 @@ MLA_compare = pd.DataFrame(mla_rows).sort_values(by=["MLA Test Accuracy Mean"], 
 MLA_compare
 
 # %%
-_, ax = plt.subplots(figsize=(16, 6))
+_, ax = plt.subplots(figsize=(10.5, 4.4), constrained_layout=True)
 
-sns.barplot(
-    x="MLA Test Accuracy Mean",
-    y="MLA Name",
-    hue="MLA Name",
-    legend=False,
-    ax=ax,
-    data=MLA_compare,
-    palette=sns.color_palette("coolwarm_r", len(MLA_compare)),
+ordered = MLA_compare.reset_index(drop=True)
+means = ordered["MLA Test Accuracy Mean"].to_numpy(dtype=float)
+stds = ordered["MLA Test Accuracy 3*STD"].to_numpy(dtype=float) / 3.0
+names = ordered["MLA Name"].tolist()
+y_pos = np.arange(len(names))
+bar_colors = [COLORS["train"] if idx == 0 else COLORS["perished"] for idx in range(len(names))]
+
+ax.barh(
+    y_pos,
+    means,
+    xerr=stds,
+    height=0.56,
+    color=bar_colors,
+    alpha=0.9,
+    edgecolor="#FFFFFF",
+    linewidth=0.8,
+    error_kw={
+        "ecolor": COLORS["ink"],
+        "elinewidth": 1.35,
+        "capsize": 3.5,
+        "capthick": 1.2,
+        "alpha": 0.72,
+    },
 )
 
-plt.title("Machine Learning Algorithm Cross-Validation Accuracy")
-plt.xlabel("Mean CV Test Accuracy (proportion)")
-plt.ylabel("Algorithm")
+for idx, (mean_val, sd_val) in enumerate(zip(means, stds, strict=True)):
+    ax.text(
+        mean_val + sd_val + 0.015,
+        idx,
+        f"{mean_val:.1%} ± {sd_val:.1%}",
+        ha="left",
+        va="center",
+        fontsize=9.2,
+        fontweight="semibold" if idx == 0 else "normal",
+        color=COLORS["ink"] if idx == 0 else COLORS["slate"],
+    )
+
+ax.set_yticks(y_pos)
+ax.set_yticklabels(names)
+ax.invert_yaxis()
+ax.set_xlim(0, 1.04)
+ax.xaxis.set_major_formatter(PercentFormatter(xmax=1))
+ax.set_xlabel("Mean CV test accuracy (±1 SD across 10 stratified splits)")
+ax.set_ylabel("")
+ax.set_title("Cross-Validation Accuracy by Baseline Model", loc="left", pad=12)
+style_ax(ax, grid_axis="x")
 
 # %% [markdown]
 # So as we can see, the top tree-based models achieve closely grouped cross-validation accuracy around **81-83%**.
