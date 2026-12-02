@@ -101,7 +101,7 @@ uv audit --locked --preview-features audit-command
 - [Ruff](https://docs.astral.sh/ruff/): Fast Python linter and code formatter with native `.ipynb` support.
 - [ty](https://docs.astral.sh/ty/): Fast static type checker and language server with cross-cell `.ipynb` support.
 - [prek](https://prek.j178.dev/): Rust-native Git hook manager enforcing repo hygiene, Jupytext sync parity, lockfile integrity, and Astral checks.
-- [pandas](https://pandas.pydata.org/), [NumPy](https://numpy.org/), [SciPy](https://scipy.org/), [scikit-learn](https://scikit-learn.org/), [XGBoost](https://xgboost.readthedocs.io/), [LightGBM](https://lightgbm.readthedocs.io/), [CatBoost](https://github.com/catboost/catboost), [statsmodels](https://www.statsmodels.org/), [Matplotlib](https://matplotlib.org/), and [seaborn](https://seaborn.pydata.org/).
+- [Polars](https://pola.rs/), [NumPy](https://numpy.org/), [SciPy](https://scipy.org/), [scikit-learn](https://scikit-learn.org/), [XGBoost](https://xgboost.readthedocs.io/), [LightGBM](https://lightgbm.readthedocs.io/), [CatBoost](https://github.com/catboost/catboost), [statsmodels](https://www.statsmodels.org/), [Matplotlib](https://matplotlib.org/), and [seaborn](https://seaborn.pydata.org/).
 
 ## 📃 License
 

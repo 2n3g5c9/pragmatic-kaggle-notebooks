@@ -121,7 +121,7 @@ else:
 #
 # ### 3.1. Import libraries
 #
-# **Visualization** is `matplotlib`/`seaborn` based, **data preprocessing** is essentially `pandas` based,  and **modelling** is mostly `scikit-learn` based.
+# **Visualization** is `matplotlib`/`seaborn` based, **data preprocessing** is essentially `polars` based, and **modelling** is mostly `scikit-learn` based.
 
 # %%
 # Load packages
@@ -133,14 +133,14 @@ from pathlib import Path
 import IPython
 import matplotlib
 import numpy as np
-import pandas as pd
+import polars as pl
 import scipy as sp
 import sklearn
 
 print("Python packages:")
 print("-" * 15)
 print(f"Python version: {sys.version}")
-print(f"pandas version: {pd.__version__}")
+print(f"Polars version: {pl.__version__}")
 print(f"matplotlib version: {matplotlib.__version__}")
 print(f"NumPy version: {np.__version__}")
 print(f"SciPy version: {sp.__version__}")
@@ -290,15 +290,24 @@ def _contrast_text_color(hex_color: str) -> str:
     return "#FFFFFF" if luminance < 0.56 else COLORS["ink"]
 
 
+def _value_counts_map(series: pl.Series) -> dict[Any, int]:
+    """Return a value -> count mapping for non-null entries of a Polars Series."""
+    return {val: int(cnt) for val, cnt in series.drop_nulls().value_counts().iter_rows()}
+
+
 def plot_survival_distributions(
-    dataset: pd.DataFrame,
+    dataset: pl.DataFrame,
     feature: str,
     *,
     bins: int | str = 24,
 ) -> None:
     """Compare a continuous feature's distribution by survival status."""
-    valid = dataset[[feature, "Survived"]].dropna()
+    valid = dataset.select(feature, "Survived").drop_nulls()
     bin_edges = np.histogram_bin_edges(valid[feature].to_numpy(), bins=bins)
+    medians = {
+        int(outcome): float(med)
+        for outcome, med in valid.group_by("Survived").agg(pl.col(feature).median()).iter_rows()
+    }
 
     fig, (ax1, ax2) = plt.subplots(
         1, 2, figsize=(11.5, 4.0), sharex=True, sharey=True, constrained_layout=True
@@ -308,7 +317,7 @@ def plot_survival_distributions(
         (ax2, 1, "Survived", COLORS["survived"], "#0F766E"),
     ]
     for ax, outcome, label, fill_color, line_color in panels:
-        series = valid.loc[valid["Survived"] == outcome, feature]
+        series = valid.filter(pl.col("Survived") == outcome)[feature]
         sns.histplot(
             series,
             bins=bin_edges,
@@ -321,7 +330,7 @@ def plot_survival_distributions(
             linewidth=0.7,
             line_kws={"linewidth": 2.0, "color": line_color},
         )
-        med = float(series.median())
+        med = medians[outcome]
         ax.axvline(med, color=line_color, linestyle="--", linewidth=1.2, alpha=0.9)
         ax.text(
             0.97,
@@ -350,26 +359,37 @@ def plot_survival_distributions(
 
 
 def plot_train_test_dist(
-    train: pd.DataFrame,
-    test: pd.DataFrame,
+    train: pl.DataFrame,
+    test: pl.DataFrame,
     feature: str,
     *,
     discrete: bool = False,
     bins: int | str = 25,
 ) -> None:
     """Compare Train vs. Test marginal distributions on shared scales."""
-    train_vals = train[feature].dropna()
-    test_vals = test[feature].dropna()
+    train_vals = train[feature].drop_nulls()
+    test_vals = test[feature].drop_nulls()
 
     fig, (ax1, ax2) = plt.subplots(
         1, 2, figsize=(11.5, 4.0), sharex=True, sharey=True, constrained_layout=True
     )
 
     if discrete:
-        max_val = int(max(train_vals.max(), test_vals.max()))
+        max_val = int(
+            max(
+                train.select(pl.col(feature).max()).item(),
+                test.select(pl.col(feature).max()).item(),
+            )
+        )
         categories = list(range(max_val + 1))
-        train_props = train_vals.value_counts(normalize=True).reindex(categories, fill_value=0.0)
-        test_props = test_vals.value_counts(normalize=True).reindex(categories, fill_value=0.0)
+        train_counts = _value_counts_map(train_vals)
+        test_counts = _value_counts_map(test_vals)
+        train_props = np.array(
+            [train_counts.get(c, 0) / len(train_vals) for c in categories], dtype=float
+        )
+        test_props = np.array(
+            [test_counts.get(c, 0) / len(test_vals) for c in categories], dtype=float
+        )
         ymax = float(max(train_props.max(), test_props.max())) * 1.18
 
         for ax, props, count, split_name, color in [
@@ -378,14 +398,14 @@ def plot_train_test_dist(
         ]:
             bars = ax.bar(
                 categories,
-                props.to_numpy(),
+                props,
                 width=0.66,
                 color=color,
                 alpha=0.86,
                 edgecolor="#FFFFFF",
                 linewidth=0.8,
             )
-            for bar, val in zip(bars, props.to_numpy(), strict=True):
+            for bar, val in zip(bars, props, strict=True):
                 if val >= 0.01:
                     ax.text(
                         bar.get_x() + bar.get_width() / 2,
@@ -408,9 +428,11 @@ def plot_train_test_dist(
     else:
         combined = np.concatenate([train_vals.to_numpy(), test_vals.to_numpy()])
         bin_edges = np.histogram_bin_edges(combined, bins=bins)
-        for ax, vals, split_name, color in [
-            (ax1, train_vals, "Train Set", COLORS["train"]),
-            (ax2, test_vals, "Test Set", COLORS["test"]),
+        train_med = float(train.select(pl.col(feature).median()).item())
+        test_med = float(test.select(pl.col(feature).median()).item())
+        for ax, vals, med, split_name, color in [
+            (ax1, train_vals, train_med, "Train Set", COLORS["train"]),
+            (ax2, test_vals, test_med, "Test Set", COLORS["test"]),
         ]:
             sns.histplot(
                 vals,
@@ -424,7 +446,6 @@ def plot_train_test_dist(
                 linewidth=0.7,
                 line_kws={"linewidth": 2.0, "color": color},
             )
-            med = float(vals.median())
             ax.axvline(med, color=color, linestyle="--", linewidth=1.2, alpha=0.9)
             ax.text(
                 0.97,
@@ -454,29 +475,36 @@ def plot_train_test_dist(
 
 
 def plot_survival_rate(
-    dataset: pd.DataFrame,
+    dataset: pl.DataFrame,
     feature: str,
     *,
-    order: Sequence[object] | None = None,
+    order: Sequence[Any] | None = None,
     labels: Mapping[Any, str] | None = None,
     title: str | None = None,
 ) -> None:
     """Plot survival probability by category with 95% CI, sample sizes, and overall baseline."""
-    valid = dataset[[feature, "Survived"]].dropna()
-    cats = list(order) if order is not None else sorted(valid[feature].unique().tolist())
-    grouped = valid.groupby(feature, observed=False)["Survived"]
-    means = grouped.mean().reindex(cats).fillna(0.0)
-    counts = grouped.count().reindex(cats).fillna(0).astype(int)
-    baseline = float(valid["Survived"].mean())
+    valid = dataset.select(feature, "Survived").drop_nulls()
+    cats = list(order) if order is not None else sorted(valid[feature].unique().to_list())
+    stats = valid.group_by(feature).agg(
+        pl.col("Survived").mean().alias("mean"),
+        pl.len().alias("count"),
+    )
+    means_map: dict[Any, float] = {}
+    counts_map: dict[Any, int] = {}
+    for cat, mean, cnt in stats.select(feature, "mean", "count").iter_rows():
+        means_map[cat] = float(mean)
+        counts_map[cat] = int(cnt)
+    baseline = float(valid.select(pl.col("Survived").mean()).item())
 
     bar_colors = [
-        COLORS["survived"] if float(means.loc[c]) >= baseline else COLORS["perished"] for c in cats
+        COLORS["survived"] if means_map.get(c, 0.0) >= baseline else COLORS["perished"]
+        for c in cats
     ]
     bar_width = 0.42 if len(cats) <= 2 else (0.5 if len(cats) == 3 else 0.6)
 
     _, ax = plt.subplots(figsize=(10.5, 4.2), constrained_layout=True)
     sns.barplot(
-        data=valid,
+        data=valid.to_dict(as_series=False),
         x=feature,
         y="Survived",
         order=cats,
@@ -515,7 +543,7 @@ def plot_survival_rate(
     )
 
     for idx, cat in enumerate(cats):
-        rate = float(means.loc[cat])
+        rate = means_map.get(cat, 0.0)
         top = max(rate, ci_tops.get(idx, rate))
         ax.text(
             idx,
@@ -531,7 +559,7 @@ def plot_survival_rate(
         )
 
     tick_labels = [
-        f"{labels[c] if labels and c in labels else c}\n(n={int(counts.loc[c]):,})" for c in cats
+        f"{labels[c] if labels and c in labels else c}\n(n={counts_map.get(c, 0):,})" for c in cats
     ]
     ax.set_xticks(range(len(cats)))
     ax.set_xticklabels(tick_labels)
@@ -565,17 +593,17 @@ def plot_survival_rate(
 
 def plot_jsd_comparison(data: Mapping[str, Sequence[float]], *, title: str) -> None:
     """Plot horizontal bootstrap Jensen-Shannon divergence boxplots with median annotations."""
-    jsd_df = pd.DataFrame({k: list(v) for k, v in data.items()})
-    height = max(3.2, 1.1 + 0.72 * len(jsd_df.columns))
+    jsd_df = pl.DataFrame({k: list(v) for k, v in data.items()})
+    height = max(3.2, 1.1 + 0.72 * jsd_df.width)
     _, ax = plt.subplots(figsize=(10.5, height), constrained_layout=True)
 
     sns.boxplot(
-        data=jsd_df,
+        data=jsd_df.to_dict(as_series=False),
         ax=ax,
         orient="h",
         width=0.52,
         linewidth=1.1,
-        palette=JSD_PALETTE[: len(jsd_df.columns)],
+        palette=JSD_PALETTE[: jsd_df.width],
         saturation=1.0,
         boxprops={"alpha": 0.82, "edgecolor": COLORS["slate"]},
         medianprops={"color": COLORS["ink"], "linewidth": 1.8},
@@ -590,14 +618,14 @@ def plot_jsd_comparison(data: Mapping[str, Sequence[float]], *, title: str) -> N
         },
     )
 
-    xmax = float(jsd_df.to_numpy().max())
+    xmax = float(jsd_df.select(pl.max_horizontal(pl.all().max())).item())
+    medians = jsd_df.select(pl.all().median()).row(0)
     ax.set_xlim(0, xmax * 1.24)
-    for idx, col in enumerate(jsd_df.columns):
-        med = float(jsd_df[col].median())
+    for idx, med in enumerate(medians):
         ax.text(
             xmax * 1.03,
             idx,
-            f"median = {med:.4f}",
+            f"median = {float(med):.4f}",
             ha="left",
             va="center",
             fontsize=8.8,
@@ -611,7 +639,7 @@ def plot_jsd_comparison(data: Mapping[str, Sequence[float]], *, title: str) -> N
 
 
 def plot_bivariate_scatter(
-    dataset: pd.DataFrame,
+    dataset: pl.DataFrame,
     x: str,
     y: str,
     *,
@@ -620,10 +648,10 @@ def plot_bivariate_scatter(
     title: str | None = None,
 ) -> None:
     """Plot a clean bivariate scatter colored semantically by survival status."""
-    valid = dataset[[x, y, "Survived"]].dropna()
+    valid = dataset.select(x, y, "Survived").drop_nulls()
     rng = np.random.default_rng(42)
-    x_vals = valid[x].to_numpy(dtype=float)
-    y_vals = valid[y].to_numpy(dtype=float)
+    x_vals = valid[x].cast(pl.Float64).to_numpy()
+    y_vals = valid[y].cast(pl.Float64).to_numpy()
     if x_jitter:
         x_vals = x_vals + rng.uniform(-x_jitter, x_jitter, size=len(x_vals))
     if y_jitter:
@@ -674,22 +702,25 @@ def plot_bivariate_scatter(
 
 
 def plot_train_test_boxplot(
-    train: pd.DataFrame,
-    test: pd.DataFrame,
+    train: pl.DataFrame,
+    test: pl.DataFrame,
     x: str,
     y: str,
     *,
-    order: Sequence[object] | None = None,
+    order: Sequence[Any] | None = None,
     labels: Mapping[Any, str] | None = None,
 ) -> None:
     """Compare grouped boxplots across Train and Test sets on a shared y-axis."""
     cats = (
         list(order)
         if order is not None
-        else sorted(set(train[x].dropna().unique()) | set(test[x].dropna().unique()))
+        else sorted(
+            set(train[x].drop_nulls().unique().to_list())
+            | set(test[x].drop_nulls().unique().to_list())
+        )
     )
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.2), sharey=True, constrained_layout=True)
-    common_kws = {
+    common_kws: dict[str, Any] = {
         "order": cats,
         "width": 0.52,
         "linewidth": 1.0,
@@ -711,7 +742,14 @@ def plot_train_test_boxplot(
         (ax1, train, "Train Set", COLORS["train_soft"]),
         (ax2, test, "Test Set", COLORS["test_soft"]),
     ]:
-        sns.boxplot(data=split_df, x=x, y=y, ax=ax, color=color, **common_kws)
+        sns.boxplot(
+            data=split_df.select(x, y).to_dict(as_series=False),
+            x=x,
+            y=y,
+            ax=ax,
+            color=color,
+            **common_kws,
+        )
         if labels is not None:
             ax.set_xticks(range(len(cats)))
             ax.set_xticklabels([labels.get(c, str(c)) for c in cats])
@@ -725,16 +763,18 @@ def plot_train_test_boxplot(
 
 
 def plot_categorical_split(
-    train: pd.DataFrame,
-    test: pd.DataFrame,
+    train: pl.DataFrame,
+    test: pl.DataFrame,
     feature: str,
     *,
-    order: Sequence[object],
+    order: Sequence[Any],
     labels: Mapping[Any, str] | None = None,
 ) -> None:
     """Compare categorical feature proportions across Train and Test sets."""
-    train_counts = train[feature].value_counts().reindex(order, fill_value=0)
-    test_counts = test[feature].value_counts().reindex(order, fill_value=0)
+    train_map = _value_counts_map(train[feature])
+    test_map = _value_counts_map(test[feature])
+    train_counts = np.array([train_map.get(c, 0) for c in order], dtype=int)
+    test_counts = np.array([test_map.get(c, 0) for c in order], dtype=int)
     train_props = train_counts / train_counts.sum()
     test_props = test_counts / test_counts.sum()
     xmax = float(max(train_props.max(), test_props.max())) * 1.32
@@ -751,14 +791,14 @@ def plot_categorical_split(
     ]:
         ax.barh(
             y_pos,
-            props.to_numpy(),
+            props,
             height=0.54,
             color=color,
             alpha=0.86,
             edgecolor="#FFFFFF",
             linewidth=0.8,
         )
-        for y_idx, (cnt, pct) in enumerate(zip(counts.to_numpy(), props.to_numpy(), strict=True)):
+        for y_idx, (cnt, pct) in enumerate(zip(counts, props, strict=True)):
             ax.text(
                 pct + xmax * 0.02,
                 y_idx,
@@ -788,28 +828,39 @@ X_TICK_LABELS: dict[str, Mapping[Any, str]] = {
 
 
 def plot_stacked_proportion(
-    dataset: pd.DataFrame,
+    dataset: pl.DataFrame,
     variable: str,
     stack_col: str,
-    categories: Sequence[object],
+    categories: Sequence[Any],
     palette: Mapping[Any, str],
     *,
     category_labels: Mapping[Any, str] | None = None,
     split: str = "",
 ) -> None:
     """Plot a 100% stacked composition bar chart with direct segment labels and sample sizes."""
-    valid = dataset[[variable, stack_col]].dropna()
-    props = pd.crosstab(valid[variable], valid[stack_col], normalize="index").reindex(
-        columns=list(categories), fill_value=0.0
+    valid = dataset.select(variable, stack_col).drop_nulls()
+    groups = sorted(valid[variable].unique().to_list())
+    summary = (
+        valid.group_by(variable, stack_col)
+        .len()
+        .with_columns(pl.col("len").sum().over(variable).alias("total"))
+        .with_columns((pl.col("len") / pl.col("total")).alias("prop"))
     )
-    counts = valid.groupby(variable, observed=False)[stack_col].count().reindex(props.index)
-    x_pos = np.arange(len(props))
-    bottom = np.zeros(len(props), dtype=float)
-    bar_width = 0.44 if len(props) <= 2 else (0.52 if len(props) == 3 else 0.6)
+    pair_props: dict[tuple[Any, Any], float] = {}
+    totals_map: dict[Any, int] = {}
+    for grp, cat, total, prop in summary.select(variable, stack_col, "total", "prop").iter_rows():
+        pair_props[(grp, cat)] = float(prop)
+        totals_map[grp] = int(total)
+    x_pos = np.arange(len(groups))
+    bottom = np.zeros(len(groups), dtype=float)
+    bar_width = 0.44 if len(groups) <= 2 else (0.52 if len(groups) == 3 else 0.6)
 
     _, ax = plt.subplots(figsize=(10.5, 4.1), constrained_layout=True)
     for cat in categories:
-        vals = props[cat].to_numpy(dtype=float)
+        vals = np.array(
+            [pair_props.get((g, cat), 0.0) for g in groups],
+            dtype=float,
+        )
         color = palette[cat]
         label = category_labels[cat] if category_labels and cat in category_labels else str(cat)
         ax.bar(
@@ -839,8 +890,8 @@ def plot_stacked_proportion(
 
     x_labels = X_TICK_LABELS.get(variable)
     tick_labels = [
-        f"{x_labels[val] if x_labels and val in x_labels else val}\n(n={int(counts.loc[val]):,})"
-        for val in props.index
+        f"{x_labels[val] if x_labels and val in x_labels else val}\n(n={totals_map[val]:,})"
+        for val in groups
     ]
     ax.set_xticks(x_pos)
     ax.set_xticklabels(tick_labels)
@@ -865,7 +916,7 @@ def plot_stacked_proportion(
 #
 # The dataset is briefly described here: [https://www.kaggle.com/competitions/titanic/data](https://www.kaggle.com/competitions/titanic/data)
 #
-# It is composed of **10 independent (feature) variables**, **1 passenger identifier** (`PassengerId`, used as the index), and **1 dependent variable** (`Survived`).
+# It is composed of **10 independent (feature) variables**, **1 passenger identifier** (`PassengerId`, kept as an identifier column rather than a model feature), and **1 dependent variable** (`Survived`).
 #
 # **Variable description**
 #
@@ -884,8 +935,8 @@ def plot_stacked_proportion(
 # |**Embarked**|Port of embarkation|C = Cherbourg, Q = Queenstown, S = Southampton|**CATEGORICAL**|
 
 # %%
-train_df = pd.read_csv("../input/train.csv").set_index(keys="PassengerId", drop=True)
-test_df = pd.read_csv("../input/test.csv").set_index(keys="PassengerId", drop=True)
+train_df = pl.read_csv("../input/train.csv")
+test_df = pl.read_csv("../input/test.csv")
 
 # %% [markdown]
 # #### Samples
@@ -898,14 +949,14 @@ train_df.sample(10)
 # 891 samples.
 
 # %%
-train_df.describe(include="all")
+train_df.describe()
 
 # %% [markdown]
 # #### Simple statistics from the test set
 # 418 samples.
 
 # %%
-test_df.describe(include="all")
+test_df.describe()
 
 
 # %% [markdown]
@@ -916,15 +967,16 @@ test_df.describe(include="all")
 # Let's have a quick look at missing data on both sets.
 
 # %%
-def plot_missing_values(dataset: pd.DataFrame, *, split: str = "") -> None:
+def plot_missing_values(dataset: pl.DataFrame, *, split: str = "") -> None:
     """Plot the proportion of missing vs. present values per feature of a dataset.
 
-    :param dataset: pandas DataFrame
+    :param dataset: Polars DataFrame
     :param split: optional split label for the title (e.g. "Train Set")
     """
-    missing_pct = dataset.isna().mean().to_numpy(dtype=float)
+    null_means = dataset.select(pl.exclude("PassengerId").is_null().mean())
+    columns = null_means.columns
+    missing_pct = null_means.to_numpy().ravel().astype(float)
     present_pct = 1.0 - missing_pct
-    columns = dataset.columns.to_numpy()
     x_pos = np.arange(len(columns))
 
     _, ax = plt.subplots(figsize=(11.5, 4.0), constrained_layout=True)
@@ -985,7 +1037,7 @@ def plot_missing_values(dataset: pd.DataFrame, *, split: str = "") -> None:
 # #### Train set
 
 # %%
-train_df.isna().sum().to_frame("Missing values").transpose()
+train_df.null_count()
 
 # %%
 plot_missing_values(train_df, split="Train Set")
@@ -994,7 +1046,7 @@ plot_missing_values(train_df, split="Train Set")
 # #### Test set
 
 # %%
-test_df.isna().sum().to_frame("Missing values").transpose()
+test_df.null_count()
 
 # %%
 plot_missing_values(test_df, split="Test Set")
@@ -1013,14 +1065,35 @@ plot_missing_values(test_df, split="Test Set")
 # It means that variables show a strong linear correlation if the absolute value of the coefficient is close to one.
 
 # %%
+def pairwise_corr(dataset: pl.DataFrame, columns: Sequence[str]) -> pl.DataFrame:
+    """Compute a pairwise Pearson correlation matrix ignoring nulls per pair."""
+    pairs = [(row, col) for row in columns for col in columns]
+    values = dataset.select([pl.corr(row, col).alias(f"{row}__{col}") for row, col in pairs]).row(0)
+    lookup = dict(zip(pairs, values, strict=True))
+    return pl.DataFrame(
+        {
+            "feature": list(columns),
+            **{col: [float(lookup[(row, col)]) for row in columns] for col in columns},
+        }
+    )
+
+
+def corr_value(corr_df: pl.DataFrame, col_a: str, col_b: str) -> float:
+    """Look up a pairwise Pearson correlation entry from a pairwise_corr DataFrame."""
+    return float(corr_df.filter(pl.col("feature") == col_a)[col_b].item())
+
+
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.8), constrained_layout=True)
 
-corr_train = train_df[["Age", "Fare", "Parch", "SibSp", "Survived"]].corr()
-corr_test = test_df[["Age", "Fare", "Parch", "SibSp"]].corr()
+train_num_cols = ["Age", "Fare", "Parch", "SibSp", "Survived"]
+test_num_cols = ["Age", "Fare", "Parch", "SibSp"]
+
+corr_train = pairwise_corr(train_df, train_num_cols)
+corr_test = pairwise_corr(test_df, test_num_cols)
 
 # Slice off the empty diagonal row/column for crisp lower-triangle matrices
-corr_train_lower = corr_train.iloc[1:, :-1]
-corr_test_lower = corr_test.iloc[1:, :-1]
+corr_train_lower = corr_train.drop("feature").to_numpy()[1:, :-1]
+corr_test_lower = corr_test.drop("feature").to_numpy()[1:, :-1]
 mask_train = np.triu(np.ones_like(corr_train_lower, dtype=bool), k=1)
 mask_test = np.triu(np.ones_like(corr_test_lower, dtype=bool), k=1)
 
@@ -1040,13 +1113,27 @@ heatmap_kws = {
     "cbar_kws": {"shrink": 0.72, "aspect": 22, "pad": 0.04, "label": "Pearson r"},
 }
 
-sns.heatmap(corr_train_lower, ax=ax1, mask=mask_train, **heatmap_kws)
+sns.heatmap(
+    corr_train_lower,
+    ax=ax1,
+    mask=mask_train,
+    xticklabels=train_num_cols[:-1],
+    yticklabels=train_num_cols[1:],
+    **heatmap_kws,
+)
 ax1.set_title("Train Set", loc="left")
 ax1.tick_params(axis="y", rotation=0)
 if ax1.collections and ax1.collections[0].colorbar is not None:
     ax1.collections[0].colorbar.outline.set_visible(False)
 
-sns.heatmap(corr_test_lower, ax=ax2, mask=mask_test, **heatmap_kws)
+sns.heatmap(
+    corr_test_lower,
+    ax=ax2,
+    mask=mask_test,
+    xticklabels=test_num_cols[:-1],
+    yticklabels=test_num_cols[1:],
+    **heatmap_kws,
+)
 ax2.set_title("Test Set", loc="left")
 ax2.tick_params(axis="y", rotation=0)
 if ax2.collections and ax2.collections[0].colorbar is not None:
@@ -1141,7 +1228,7 @@ plot_train_test_dist(train_df, test_df, "Age", bins=24)
 # Let's compute the JS divergence for `Age`, we will compare this value later with other features.
 
 # %%
-age_jsd = JSD(train_df["Age"].dropna().to_numpy(), test_df["Age"].dropna().to_numpy())
+age_jsd = JSD(train_df["Age"].drop_nulls().to_numpy(), test_df["Age"].drop_nulls().to_numpy())
 print("Jensen-Shannon divergence of Age:", np.mean(age_jsd))
 print("Standard deviation:", np.std(age_jsd))
 
@@ -1170,12 +1257,17 @@ sns.histplot(
     linewidth=0.7,
     line_kws={"linewidth": 2.2, "color": COLORS["train"]},
 )
-fare_med = float(train_df["Fare"].median())
+fare_med_raw, fare_skew_raw = train_df.select(
+    median=pl.col("Fare").median(),
+    skew=pl.col("Fare").skew(bias=False),
+).row(0)
+fare_med = float(fare_med_raw)
+fare_skew = float(fare_skew_raw)
 ax.axvline(fare_med, color=COLORS["train"], linestyle="--", linewidth=1.2, alpha=0.9)
 ax.text(
     0.98,
     0.92,
-    f"Skewness = {train_df['Fare'].skew():.2f}\nMedian = {fare_med:.2f}",
+    f"Skewness = {fare_skew:.2f}\nMedian = {fare_med:.2f}",
     transform=ax.transAxes,
     ha="right",
     va="top",
@@ -1213,7 +1305,7 @@ plot_train_test_dist(train_df, test_df, "Fare", bins=30)
 # Let's compute the JS divergence for `Fare`, we will compare this value later with other features.
 
 # %%
-fare_jsd = JSD(train_df["Fare"].dropna().to_numpy(), test_df["Fare"].dropna().to_numpy())
+fare_jsd = JSD(train_df["Fare"].drop_nulls().to_numpy(), test_df["Fare"].drop_nulls().to_numpy())
 print("Jensen-Shannon divergence of Fare:", np.mean(fare_jsd))
 print("Standard deviation:", np.std(fare_jsd))
 
@@ -1311,7 +1403,7 @@ sns.regplot(
     scatter_kws={"alpha": 0.42, "s": 28, "edgecolors": "#FFFFFF", "linewidths": 0.4},
     line_kws={"linewidth": 2.2},
 )
-ax1.set_title(f"Train Set (r = {corr_train.loc['Age', 'Fare']:.2f})", loc="left")
+ax1.set_title(f"Train Set (r = {corr_value(corr_train, 'Age', 'Fare'):.2f})", loc="left")
 style_ax(ax1, grid_axis="both")
 
 sns.regplot(
@@ -1323,15 +1415,15 @@ sns.regplot(
     scatter_kws={"alpha": 0.42, "s": 28, "edgecolors": "#FFFFFF", "linewidths": 0.4},
     line_kws={"linewidth": 2.2},
 )
-ax2.set_title(f"Test Set (r = {corr_test.loc['Age', 'Fare']:.2f})", loc="left")
+ax2.set_title(f"Test Set (r = {corr_value(corr_test, 'Age', 'Fare'):.2f})", loc="left")
 ax2.set_ylabel("")
 style_ax(ax2, grid_axis="both")
 
 fig.suptitle("Age vs. Fare Linear Trend: Train vs. Test", x=0.01, ha="left")
 
 # %%
-print("PCC for the train set: ", corr_train["Age"]["Fare"])
-print("PCC for the test set: ", corr_test["Age"]["Fare"])
+print("PCC for the train set: ", corr_value(corr_train, "Age", "Fare"))
+print("PCC for the test set: ", corr_value(corr_test, "Age", "Fare"))
 
 # %% [markdown]
 # **Conclusion:** `Age` and `Fare` tend to be much more linearly correlated on the test set than on the train set (remember that the `Fare` distribution is skewed though).
@@ -1346,8 +1438,8 @@ plot_bivariate_scatter(train_df, "Age", "Parch", y_jitter=0.12)
 plot_train_test_boxplot(train_df, test_df, "Parch", "Age")
 
 # %%
-print("PCC for the train set: ", corr_train["Age"]["Parch"])
-print("PCC for the test set: ", corr_test["Age"]["Parch"])
+print("PCC for the train set: ", corr_value(corr_train, "Age", "Parch"))
+print("PCC for the test set: ", corr_value(corr_test, "Age", "Parch"))
 
 # %% [markdown]
 # **Conclusion:** there are noticeable differences on the distributions of those features between the train set and the test set. It can be stabilized by making age bins though.
@@ -1362,8 +1454,8 @@ plot_bivariate_scatter(train_df, "Fare", "Parch", y_jitter=0.12)
 plot_train_test_boxplot(train_df, test_df, "Parch", "Fare")
 
 # %%
-print("PCC for the train set: ", corr_train["Fare"]["Parch"])
-print("PCC for the test set: ", corr_test["Fare"]["Parch"])
+print("PCC for the train set: ", corr_value(corr_train, "Fare", "Parch"))
+print("PCC for the test set: ", corr_value(corr_test, "Fare", "Parch"))
 
 # %% [markdown]
 # **Conclusion:** although they have similar correlation coefficients, distributions differ between both sets.
@@ -1378,8 +1470,8 @@ plot_bivariate_scatter(train_df, "Fare", "SibSp", y_jitter=0.12)
 plot_train_test_boxplot(train_df, test_df, "SibSp", "Fare")
 
 # %%
-print("PCC for the train set: ", corr_train["Fare"]["SibSp"])
-print("PCC for the test set: ", corr_test["Fare"]["SibSp"])
+print("PCC for the train set: ", corr_value(corr_train, "Fare", "SibSp"))
+print("PCC for the test set: ", corr_value(corr_test, "Fare", "SibSp"))
 
 # %% [markdown]
 # **Conclusion:** although they have similar correlation coefficients, distributions differ between both sets.
@@ -1394,8 +1486,8 @@ plot_bivariate_scatter(train_df, "Parch", "SibSp", x_jitter=0.14, y_jitter=0.14)
 plot_train_test_boxplot(train_df, test_df, "SibSp", "Parch")
 
 # %%
-print("PCC for the train set: ", corr_train["Parch"]["SibSp"])
-print("PCC for the test set: ", corr_test["Parch"]["SibSp"])
+print("PCC for the train set: ", corr_value(corr_train, "Parch", "SibSp"))
+print("PCC for the test set: ", corr_value(corr_test, "Parch", "SibSp"))
 
 # %% [markdown]
 # **Conclusion:** distributions look quite the same with strong correlation coefficients, we will combine them later.
@@ -1491,17 +1583,20 @@ import statsmodels.api as sm
 from statsmodels.formula.api import ols
 
 
-def compute_anova(dataset, group, weight):
+def compute_anova(dataset: pl.DataFrame, group: str, weight: str) -> float:
     """Compute one-way ANOVA effect size (eta-squared).
 
-    :param dataset: pandas DataFrame
+    :param dataset: Polars DataFrame
     :param group: categorical feature name
     :param weight: continuous feature name
     :return: eta-squared effect size
     """
-    mod = ols(f"{weight} ~ C({group})", data=dataset).fit()
+    valid = dataset.select(group, weight).drop_nulls().to_dict(as_series=False)
+    mod = ols(f"{weight} ~ C({group})", data=valid).fit()
     aov_table = sm.stats.anova_lm(mod, typ=2)
-    return aov_table["sum_sq"].iloc[0] / (aov_table["sum_sq"].iloc[0] + aov_table["sum_sq"].iloc[1])
+    return float(
+        aov_table["sum_sq"].iloc[0] / (aov_table["sum_sq"].iloc[0] + aov_table["sum_sq"].iloc[1])
+    )
 
 
 # %% [markdown]
@@ -1532,14 +1627,21 @@ def compute_anova(dataset, group, weight):
 from scipy.stats import chi2_contingency
 
 
-def chisq(dataset, c1, c2):
+def chisq(dataset: pl.DataFrame, c1: str, c2: str) -> None:
     """Perform the Chi-squared independence test.
 
-    :param dataset: pandas DataFrame
+    :param dataset: Polars DataFrame
     :param c1: feature 1
     :param c2: feature 2
     """
-    ctsum = pd.crosstab(dataset[c2], dataset[c1])
+    valid = dataset.select(c1, c2).drop_nulls()
+    rows = sorted(valid[c2].unique().to_list())
+    cols = sorted(valid[c1].unique().to_list())
+    counts = {
+        (row[0], row[1]): int(row[2])
+        for row in valid.group_by(c2, c1).len().select(c2, c1, "len").iter_rows()
+    }
+    ctsum = np.array([[counts.get((r, c), 0) for c in cols] for r in rows], dtype=int)
     result = chi2_contingency(ctsum)
 
     print("Chi^2:", result.statistic)
@@ -1597,10 +1699,10 @@ print("ANOVA 1-way for the test set: ", test_esq_sm)
 # Let's first write a quick function to plot the proportion of `Embarked` by another discrete variable.
 
 # %%
-def plot_embarked_variable(dataset: pd.DataFrame, variable: str, *, split: str = "") -> None:
+def plot_embarked_variable(dataset: pl.DataFrame, variable: str, *, split: str = "") -> None:
     """Plot the proportion of Embarked values within each value of variable.
 
-    :param dataset: pandas DataFrame
+    :param dataset: Polars DataFrame
     :param variable: discrete variable on the x-axis
     :param split: optional split label for the chart title
     """
@@ -1740,10 +1842,10 @@ print("ANOVA 1-way for the test set: ", test_esq_sm)
 # Let's first write a quick function to plot the proportion of `Sex` by another discrete variable.
 
 # %%
-def plot_sex_variable(dataset: pd.DataFrame, variable: str, *, split: str = "") -> None:
+def plot_sex_variable(dataset: pl.DataFrame, variable: str, *, split: str = "") -> None:
     """Plot the proportion of Sex values within each value of variable.
 
-    :param dataset: pandas DataFrame
+    :param dataset: Polars DataFrame
     :param variable: discrete variable on the x-axis
     :param split: optional split label for the chart title
     """
@@ -1857,10 +1959,10 @@ print("ANOVA 1-way for the test set: ", test_esq_sm)
 # Let's first write a quick function to plot the proportion of `Pclass` by another discrete variable.
 
 # %%
-def plot_pclass_variable(dataset: pd.DataFrame, variable: str, *, split: str = "") -> None:
+def plot_pclass_variable(dataset: pl.DataFrame, variable: str, *, split: str = "") -> None:
     """Plot the proportion of Pclass values within each value of variable.
 
-    :param dataset: pandas DataFrame
+    :param dataset: Polars DataFrame
     :param variable: discrete variable on the x-axis
     :param split: optional split label for the chart title
     """
@@ -1919,24 +2021,25 @@ chisq(test_df, "Pclass", "SibSp")
 # Outliers can hurt model generalization; let's drop a 1% ratio on `train_df` with the **Isolation Forest** algorithm on `Age`, `Fare`, `Parch`, `SibSp`. For details on the algorithm, see the original paper: https://doi.org/10.1109/ICDM.2008.17.
 
 # %%
-X_train = train_df[["Age", "Fare", "Parch", "SibSp"]].copy(deep=True).dropna()
+outlier_features = ["Age", "Fare", "Parch", "SibSp"]
+X_train = train_df.select("PassengerId", *outlier_features).drop_nulls()
 
 std_scaler = StandardScaler()
-X_scaled = std_scaler.fit_transform(X_train)
+X_scaled = std_scaler.fit_transform(X_train.select(outlier_features))
 
 clf = ensemble.IsolationForest(contamination=0.01, random_state=0)
 y_pred = clf.fit_predict(X_scaled)
 
-X_train["isOutlier"] = y_pred
+X_train = X_train.with_columns(pl.Series("isOutlier", y_pred))
 
-outliers_list = X_train.index[X_train["isOutlier"] == -1].tolist()
-train_df = train_df.drop(outliers_list)
+outliers_df = X_train.filter(pl.col("isOutlier") == -1)
+train_df = train_df.join(outliers_df.select("PassengerId"), on="PassengerId", how="anti")
 
 # %% [markdown]
 # #### Deleted outliers (1% ratio)
 
 # %%
-X_train[X_train["isOutlier"] == -1]
+outliers_df
 
 # %% [markdown]
 # ### 4.2. Feature engineering
@@ -1946,8 +2049,52 @@ X_train[X_train["isOutlier"] == -1]
 # Map `Sex` to a binary indicator (`0` = male, `1` = female).
 
 # %%
-train_df["Sex"] = train_df["Sex"].map({"male": 0, "female": 1})
-test_df["Sex"] = test_df["Sex"].map({"male": 0, "female": 1})
+def encode_dummies(
+    dataset: pl.DataFrame,
+    column: str,
+    *,
+    prefix: str | None = None,
+    drop_first: bool = True,
+) -> pl.DataFrame:
+    """One-hot encode a column into sorted boolean indicators with optional drop_first."""
+    col_prefix = prefix or column
+    categories = sorted(dataset[column].drop_nulls().unique().to_list())
+    kept = categories[1:] if drop_first else categories
+    return dataset.with_columns(
+        [pl.col(column).eq_missing(cat).alias(f"{col_prefix}_{cat}") for cat in kept]
+    ).drop(column)
+
+
+def quantile_breaks(dataset: pl.DataFrame, column: str, n_bins: int) -> list[float]:
+    """Compute interior linear-quantile breakpoints for n_bins equal-frequency bins."""
+    quantiles = [i / n_bins for i in range(1, n_bins)]
+    return [
+        float(val)
+        for val in dataset.select(
+            [
+                pl.col(column).quantile(q, interpolation="linear").alias(f"q{i}")
+                for i, q in enumerate(quantiles)
+            ]
+        ).row(0)
+    ]
+
+
+def align_columns(
+    dataset: pl.DataFrame,
+    columns: Sequence[str],
+    *,
+    fill_value: bool = False,
+) -> pl.DataFrame:
+    """Align a DataFrame's columns to a reference order, filling missing columns."""
+    missing = [pl.lit(fill_value).alias(col) for col in columns if col not in dataset.columns]
+    if missing:
+        dataset = dataset.with_columns(missing)
+    return dataset.select(columns)
+
+
+sex_map = {"male": 0, "female": 1}
+train_df = train_df.with_columns(pl.col("Sex").replace_strict(sex_map, return_dtype=pl.Int64))
+test_df = test_df.with_columns(pl.col("Sex").replace_strict(sex_map, return_dtype=pl.Int64))
 
 # %% [markdown]
 # ### Fare
@@ -1955,17 +2102,18 @@ test_df["Sex"] = test_df["Sex"].map({"male": 0, "female": 1})
 # There is 1 missing `Fare` value in `test_df`; fill missing values using the **training** median.
 
 # %%
-fare_median = train_df["Fare"].median()
-train_df["Fare"] = train_df["Fare"].fillna(fare_median)
-test_df["Fare"] = test_df["Fare"].fillna(fare_median)
+fare_median = float(train_df.select(pl.col("Fare").median()).item())
+train_df = train_df.with_columns(pl.col("Fare").fill_null(fare_median))
+test_df = test_df.with_columns(pl.col("Fare").fill_null(fare_median))
 
 # %% [markdown]
 # #### Reducing Fare skewness
 
 # %%
 # Apply log transform to positive Fare values to reduce right skewness
-train_df["Fare"] = train_df["Fare"].map(lambda x: np.log(x) if x > 0 else 0.0)
-test_df["Fare"] = test_df["Fare"].map(lambda x: np.log(x) if x > 0 else 0.0)
+log_fare_expr = pl.when(pl.col("Fare") > 0).then(pl.col("Fare").log()).otherwise(0.0).alias("Fare")
+train_df = train_df.with_columns(log_fare_expr)
+test_df = test_df.with_columns(log_fare_expr)
 
 _, ax = plt.subplots(figsize=(11, 4.0), constrained_layout=True)
 sns.histplot(
@@ -1980,12 +2128,17 @@ sns.histplot(
     linewidth=0.7,
     line_kws={"linewidth": 2.2, "color": COLORS["train"]},
 )
-log_fare_med = float(train_df["Fare"].median())
+log_fare_med_raw, log_fare_skew_raw = train_df.select(
+    median=pl.col("Fare").median(),
+    skew=pl.col("Fare").skew(bias=False),
+).row(0)
+log_fare_med = float(log_fare_med_raw)
+log_fare_skew = float(log_fare_skew_raw)
 ax.axvline(log_fare_med, color=COLORS["train"], linestyle="--", linewidth=1.2, alpha=0.9)
 ax.text(
     0.98,
     0.92,
-    f"Skewness = {train_df['Fare'].skew():.2f}\nMedian = {log_fare_med:.2f}",
+    f"Skewness = {log_fare_skew:.2f}\nMedian = {log_fare_med:.2f}",
     transform=ax.transAxes,
     ha="right",
     va="top",
@@ -2009,15 +2162,16 @@ style_ax(ax, grid_axis="y")
 # Fit 6 quantile bin edges on `train_df["Fare"]` and apply the same cutoffs to `test_df`.
 
 # %%
-_, fare_bins = pd.qcut(train_df["Fare"], 6, retbins=True)
-fare_bins[0] = -np.inf
-fare_bins[-1] = np.inf
+fare_breaks = quantile_breaks(train_df, "Fare", n_bins=6)
+fare_bin_expr = (
+    pl.col("Fare")
+    .bin_intervals(fare_breaks, labels=False, right_closed=True)
+    .cast(pl.Int64)
+    .alias("FareBin_Code")
+)
 
-train_df["FareBin_Code"] = pd.cut(train_df["Fare"], bins=fare_bins, labels=False).astype(int)
-test_df["FareBin_Code"] = pd.cut(test_df["Fare"], bins=fare_bins, labels=False).astype(int)
-
-train_df = train_df.drop(columns=["Fare"])
-test_df = test_df.drop(columns=["Fare"])
+train_df = train_df.with_columns(fare_bin_expr).drop("Fare")
+test_df = test_df.with_columns(fare_bin_expr).drop("Fare")
 
 # %% [markdown]
 # Let's verify whether log-transforming and quantile-binning `Fare` reduced the train-test divergence.
@@ -2046,25 +2200,31 @@ plot_jsd_comparison(
 # Ticket numbers may carry an alphanumeric prefix tied to booking office or class. Strip punctuation (`.` and `/`) and normalize case before one-hot encoding.
 
 # %%
-def extract_ticket_prefix(series: pd.Series) -> pd.Series:
-    return series.map(
-        lambda x: (
-            x.replace(".", "").replace("/", "").strip().split()[0].upper()
-            if not x.isdigit()
-            else "X"
+def ticket_prefix_expr(column: str = "Ticket") -> pl.Expr:
+    return (
+        pl.when(pl.col(column).str.contains(r"^\d+$"))
+        .then(pl.lit("X"))
+        .otherwise(
+            pl.col(column)
+            .str.replace_all(r"[./]", "")
+            .str.strip_chars()
+            .str.split(" ")
+            .list.first()
+            .str.to_uppercase()
         )
+        .alias(column)
     )
 
 
-train_df["Ticket"] = extract_ticket_prefix(train_df["Ticket"])
-test_df["Ticket"] = extract_ticket_prefix(test_df["Ticket"])
+train_df = train_df.with_columns(ticket_prefix_expr())
+test_df = test_df.with_columns(ticket_prefix_expr())
 
 # %% [markdown]
 # #### Getting Ticket dummy variables
 
 # %%
-train_df = pd.get_dummies(train_df, columns=["Ticket"], drop_first=True)
-test_df = pd.get_dummies(test_df, columns=["Ticket"], drop_first=True)
+train_df = encode_dummies(train_df, "Ticket", drop_first=True)
+test_df = encode_dummies(test_df, "Ticket", drop_first=True)
 
 # %% [markdown]
 # ### Title
@@ -2072,31 +2232,43 @@ test_df = pd.get_dummies(test_df, columns=["Ticket"], drop_first=True)
 # Extract passenger honorifics from `Name`, normalize French/equivalent forms (`Mlle`, `Ms` -> `Miss`; `Mme` -> `Mrs`), and group titles occurring fewer than 10 times in `train_df` (plus any unseen test titles) into `Rare`.
 
 # %%
-def extract_titles(series: pd.Series) -> pd.Series:
-    raw = series.map(lambda x: x.split(",")[1].split(".")[0].strip())
-    return raw.replace({"Mlle": "Miss", "Ms": "Miss", "Mme": "Mrs"})
+def title_expr(column: str = "Name") -> pl.Expr:
+    return (
+        pl.col(column)
+        .str.split(",")
+        .list.get(1)
+        .str.split(".")
+        .list.first()
+        .str.strip_chars()
+        .replace({"Mlle": "Miss", "Ms": "Miss", "Mme": "Mrs"})
+        .alias("Title")
+    )
 
 
-train_titles = extract_titles(train_df["Name"])
-test_titles = extract_titles(test_df["Name"])
+train_df = train_df.with_columns(title_expr())
+test_df = test_df.with_columns(title_expr())
 
-frequent_titles = set(train_titles.value_counts()[lambda counts: counts >= 10].index)
+frequent_titles = train_df["Title"].value_counts().filter(pl.col("count") >= 10)["Title"].to_list()
 title_codes = {"Mr": 0, "Miss": 1, "Mrs": 2, "Master": 3, "Rare": 4}
+frequent_title_codes = {
+    title: title_codes[title] for title in frequent_titles if title in title_codes
+}
+title_code_expr = (
+    pl.col("Title")
+    .replace_strict(frequent_title_codes, default=title_codes["Rare"], return_dtype=pl.Int64)
+    .alias("Title")
+)
 
-train_df["Title"] = (
-    train_titles.where(train_titles.isin(frequent_titles), "Rare").map(title_codes).astype(int)
-)
-test_df["Title"] = (
-    test_titles.where(test_titles.isin(frequent_titles), "Rare").map(title_codes).astype(int)
-)
+train_df = train_df.with_columns(title_code_expr)
+test_df = test_df.with_columns(title_code_expr)
 
 # %% [markdown]
 # #### Getting Title dummy variables
 # `Title` is nominal rather than ordinal, so let's create `k - 1` dummy variables out of it.
 
 # %%
-train_df = pd.get_dummies(train_df, columns=["Title"], drop_first=True)
-test_df = pd.get_dummies(test_df, columns=["Title"], drop_first=True)
+train_df = encode_dummies(train_df, "Title", drop_first=True)
+test_df = encode_dummies(test_df, "Title", drop_first=True)
 
 # %% [markdown]
 # ### Family_Size
@@ -2104,8 +2276,9 @@ test_df = pd.get_dummies(test_df, columns=["Title"], drop_first=True)
 # Combine `Parch` and `SibSp` into total aboard family size: `Family_Size = Parch + SibSp + 1`.
 
 # %%
-train_df["Family_Size"] = train_df["Parch"] + train_df["SibSp"] + 1
-test_df["Family_Size"] = test_df["Parch"] + test_df["SibSp"] + 1
+family_size_expr = (pl.col("Parch") + pl.col("SibSp") + 1).alias("Family_Size")
+train_df = train_df.with_columns(family_size_expr)
+test_df = test_df.with_columns(family_size_expr)
 
 # %%
 fs_jsd = JSD(
@@ -2131,11 +2304,13 @@ plot_jsd_comparison(
 
 # %%
 print("Train dataset missing columns:")
-train_df.loc[:, train_df.isna().any()].isna().sum().to_frame("Missing values").transpose()
+train_nulls = train_df.null_count()
+train_nulls.select(col for col in train_nulls.columns if train_nulls[col].item() > 0)
 
 # %%
 print("Test dataset missing columns:")
-test_df.loc[:, test_df.isna().any()].isna().sum().to_frame("Missing values").transpose()
+test_nulls = test_df.null_count()
+test_nulls.select(col for col in test_nulls.columns if test_nulls[col].item() > 0)
 
 # %% [markdown]
 # #### Dropping Name, Parch, SibSp
@@ -2145,8 +2320,8 @@ test_df.loc[:, test_df.isna().any()].isna().sum().to_frame("Missing values").tra
 # * `SibSp`: used to create `Family_Size`
 
 # %%
-train_df = train_df.drop(columns=["Name", "Parch", "SibSp"])
-test_df = test_df.drop(columns=["Name", "Parch", "SibSp"])
+train_df = train_df.drop("Name", "Parch", "SibSp")
+test_df = test_df.drop("Name", "Parch", "SibSp")
 
 # %% [markdown]
 # ### Embarked
@@ -2154,16 +2329,16 @@ test_df = test_df.drop(columns=["Name", "Parch", "SibSp"])
 # Fill missing `Embarked` values using the training mode (`"S"`).
 
 # %%
-embarked_mode = train_df["Embarked"].mode()[0]
-train_df["Embarked"] = train_df["Embarked"].fillna(embarked_mode)
-test_df["Embarked"] = test_df["Embarked"].fillna(embarked_mode)
+embarked_mode = train_df["Embarked"].drop_nulls().mode().item(0)
+train_df = train_df.with_columns(pl.col("Embarked").fill_null(embarked_mode))
+test_df = test_df.with_columns(pl.col("Embarked").fill_null(embarked_mode))
 
 # %% [markdown]
 # #### Getting Embarked dummy variables
 
 # %%
-train_df = pd.get_dummies(train_df, columns=["Embarked"], drop_first=True)
-test_df = pd.get_dummies(test_df, columns=["Embarked"], drop_first=True)
+train_df = encode_dummies(train_df, "Embarked", drop_first=True)
+test_df = encode_dummies(test_df, "Embarked", drop_first=True)
 
 # %% [markdown]
 # ### Deck
@@ -2171,8 +2346,9 @@ test_df = pd.get_dummies(test_df, columns=["Embarked"], drop_first=True)
 # Many `Cabin` entries are missing (especially in 3rd class). Fill missing values with `"X"` and extract the leading deck letter, then inspect survival by deck on `train_df`.
 
 # %%
-train_df["Cabin"] = train_df["Cabin"].map(lambda x: x[0] if pd.notna(x) else "X")
-test_df["Cabin"] = test_df["Cabin"].map(lambda x: x[0] if pd.notna(x) else "X")
+cabin_deck_expr = pl.col("Cabin").fill_null("X").str.slice(0, 1).alias("Cabin")
+train_df = train_df.with_columns(cabin_deck_expr)
+test_df = test_df.with_columns(cabin_deck_expr)
 
 # %%
 cabin_order = ["A", "B", "C", "D", "E", "F", "G", "T", "X"]
@@ -2188,12 +2364,12 @@ plot_survival_rate(
 # #### Getting Deck dummy variables
 
 # %%
-train_df = pd.get_dummies(train_df, columns=["Cabin"], prefix="Deck", drop_first=True)
-test_df = pd.get_dummies(test_df, columns=["Cabin"], prefix="Deck", drop_first=True)
+train_df = encode_dummies(train_df, "Cabin", prefix="Deck", drop_first=True)
+test_df = encode_dummies(test_df, "Cabin", prefix="Deck", drop_first=True)
 
-# Align test_df dummy columns to train_df's feature columns (ignoring Survived)
-feature_cols_with_age = [c for c in train_df.columns if c != "Survived"]
-test_df = test_df.reindex(columns=feature_cols_with_age, fill_value=False)
+# Align test_df dummy columns to train_df features (keeping PassengerId, excluding Survived)
+feature_cols_with_age = [c for c in train_df.columns if c not in ("PassengerId", "Survived")]
+test_df = align_columns(test_df, ["PassengerId", *feature_cols_with_age], fill_value=False)
 
 # %% [markdown]
 # ### Age
@@ -2213,23 +2389,26 @@ mice_cols = [
     "Title_4",
 ]
 mice_imputer = IterativeImputer(random_state=0, max_iter=20)
-train_df["Age"] = np.clip(mice_imputer.fit_transform(train_df[mice_cols])[:, 0], 0.42, 80.0)
-test_df["Age"] = np.clip(mice_imputer.transform(test_df[mice_cols])[:, 0], 0.42, 80.0)
+train_age = np.clip(mice_imputer.fit_transform(train_df.select(mice_cols))[:, 0], 0.42, 80.0)
+test_age = np.clip(mice_imputer.transform(test_df.select(mice_cols))[:, 0], 0.42, 80.0)
+train_df = train_df.with_columns(pl.Series("Age", train_age))
+test_df = test_df.with_columns(pl.Series("Age", test_age))
 
 # %% [markdown]
 # #### Making Age bins
 # Fit 5 balanced quintile bin cutoffs (`~[0.42, 19, 26, 30, 40, 80]`) on `train_df["Age"]` and apply them to `test_df`.
 
 # %%
-_, age_bins = pd.qcut(train_df["Age"], 5, retbins=True)
-age_bins[0] = -np.inf
-age_bins[-1] = np.inf
+age_breaks = quantile_breaks(train_df, "Age", n_bins=5)
+age_bin_expr = (
+    pl.col("Age")
+    .bin_intervals(age_breaks, labels=False, right_closed=True)
+    .cast(pl.Int64)
+    .alias("AgeBin_Code")
+)
 
-train_df["AgeBin_Code"] = pd.cut(train_df["Age"], bins=age_bins, labels=False).astype(int)
-test_df["AgeBin_Code"] = pd.cut(test_df["Age"], bins=age_bins, labels=False).astype(int)
-
-train_df = train_df.drop(columns=["Age"])
-test_df = test_df.drop(columns=["Age"])
+train_df = train_df.with_columns(age_bin_expr).drop("Age")
+test_df = test_df.with_columns(age_bin_expr).drop("Age")
 
 # %% [markdown]
 # Let's compare `Sex`, `Pclass`, and `AgeBin_Code` by `Survived` on `train_df`.
@@ -2240,25 +2419,29 @@ age_bin_order = [0, 1, 2, 3, 4]
 sex_rows = [(0, "Male"), (1, "Female")]
 pclass_cols = [(1, "1st Class"), (2, "2nd Class"), (3, "3rd Class")]
 
+grid_counts = {
+    (int(sex), int(pclass), int(surv), int(age_bin)): int(cnt)
+    for sex, pclass, surv, age_bin, cnt in train_df.group_by(
+        "Sex", "Pclass", "Survived", "AgeBin_Code"
+    )
+    .len()
+    .select("Sex", "Pclass", "Survived", "AgeBin_Code", "len")
+    .iter_rows()
+}
+
 fig, axes = plt.subplots(
     2, 3, figsize=(11.5, 6.2), sharex=True, sharey=True, constrained_layout=True
 )
 for row_idx, (sex_val, sex_name) in enumerate(sex_rows):
     for col_idx, (pclass_val, pclass_name) in enumerate(pclass_cols):
         ax = axes[row_idx, col_idx]
-        subset = train_df[(train_df["Sex"] == sex_val) & (train_df["Pclass"] == pclass_val)]
-        perished = (
-            subset.loc[subset["Survived"] == 0, "AgeBin_Code"]
-            .value_counts()
-            .reindex(age_bin_order, fill_value=0)
-            .to_numpy()
+        perished = np.array(
+            [grid_counts.get((sex_val, pclass_val, 0, b), 0) for b in age_bin_order], dtype=int
         )
-        survived = (
-            subset.loc[subset["Survived"] == 1, "AgeBin_Code"]
-            .value_counts()
-            .reindex(age_bin_order, fill_value=0)
-            .to_numpy()
+        survived = np.array(
+            [grid_counts.get((sex_val, pclass_val, 1, b), 0) for b in age_bin_order], dtype=int
         )
+        panel_total = int(perished.sum() + survived.sum())
         ax.bar(
             age_bin_order,
             perished,
@@ -2279,7 +2462,7 @@ for row_idx, (sex_val, sex_name) in enumerate(sex_rows):
             label=SURVIVAL_LABELS[1],
         )
         ax.set_xticks(age_bin_order)
-        ax.set_title(f"{sex_name} | {pclass_name} (n = {len(subset):,})", loc="left", fontsize=10.5)
+        ax.set_title(f"{sex_name} | {pclass_name} (n = {panel_total:,})", loc="left", fontsize=10.5)
         if row_idx == 1:
             ax.set_xlabel("Age quintile (AgeBin_Code)")
         if col_idx == 0:
@@ -2303,8 +2486,8 @@ fig.suptitle("Passenger Survival by Sex, Class, and Age Quintile", x=0.01, ha="l
 # ### A glance at our dataset
 
 # %%
-train_df["Survived"] = train_df["Survived"].astype(int)
-train_df.sample(5, random_state=0)
+train_df = train_df.with_columns(pl.col("Survived").cast(pl.Int64))
+train_df.sample(5, seed=0)
 
 # %% [markdown]
 # ### 4.3. Data formatting
@@ -2312,9 +2495,10 @@ train_df.sample(5, random_state=0)
 # Separate `X`, `y`, and aligned `X_test`. Feature standardization (`StandardScaler`) is placed inside each scikit-learn `Pipeline` in Step 5 so validation folds never leak mean/variance into training folds.
 
 # %%
-X = train_df.drop(columns=["Survived"])
+X = train_df.drop("PassengerId", "Survived")
 y = train_df["Survived"]
-X_test = test_df.reindex(columns=X.columns, fill_value=False)
+X_test = align_columns(test_df, X.columns, fill_value=False)
+test_passenger_ids = test_df["PassengerId"]
 
 # %% [markdown]
 # ## Step 5: Modeling the data <a id="step5"></a>
@@ -2357,16 +2541,15 @@ for alg in MLA:
         }
     )
 
-MLA_compare = pd.DataFrame(mla_rows).sort_values(by=["MLA Test Accuracy Mean"], ascending=False)
+MLA_compare = pl.DataFrame(mla_rows).sort("MLA Test Accuracy Mean", descending=True)
 MLA_compare
 
 # %%
 _, ax = plt.subplots(figsize=(10.5, 4.4), constrained_layout=True)
 
-ordered = MLA_compare.reset_index(drop=True)
-means = ordered["MLA Test Accuracy Mean"].to_numpy(dtype=float)
-stds = ordered["MLA Test Accuracy 3*STD"].to_numpy(dtype=float) / 3.0
-names = ordered["MLA Name"].tolist()
+means = MLA_compare["MLA Test Accuracy Mean"].cast(pl.Float64).to_numpy()
+stds = MLA_compare["MLA Test Accuracy 3*STD"].cast(pl.Float64).to_numpy() / 3.0
+names = MLA_compare["MLA Name"].to_list()
 y_pos = np.arange(len(names))
 bar_colors = [COLORS["train"] if idx == 0 else COLORS["perished"] for idx in range(len(names))]
 
@@ -2578,12 +2761,13 @@ print("-" * 15)
 # Let's inspect the predicted survival distribution on the unlabeled test set.
 
 # %%
-test_predictions = pd.Series(
-    grid_soft.predict(X_test).astype(int), index=X_test.index, name="Survived"
+test_predictions = pl.Series("Survived", grid_soft.predict(X_test).astype(int))
+print(
+    "Predicted Test Survival Distribution:\n",
+    test_predictions.value_counts(normalize=True).sort("Survived"),
 )
-print("Predicted Test Survival Distribution:\n", test_predictions.value_counts(normalize=True))
-submit = test_predictions.to_frame()
-# submit.to_csv("../output/submission.csv", index=True)
+submit = pl.DataFrame({"PassengerId": test_passenger_ids, "Survived": test_predictions})
+# submit.write_csv("../output/submission.csv")
 
 # %% [markdown]
 # In practice on the Kaggle public leaderboard, high-dimensional one-hot representations (`Ticket_*`, `Deck_*`, `Embarked_*`) can score slightly below cross-validation (~0.799 historically) when rare categories shift between splits.
@@ -2601,48 +2785,51 @@ submit = test_predictions.to_frame()
 
 # %%
 ambiguous_cols = [c for c in X.columns if c.startswith(("Deck_", "Embarked_", "Ticket_"))]
-simple_train_df = train_df.drop(columns=ambiguous_cols).copy()
-simple_test_df = X_test.drop(columns=ambiguous_cols).copy()
+simple_train_df = train_df.drop(ambiguous_cols)
+simple_test_df = X_test.drop(ambiguous_cols)
 
 # %% [markdown]
 # #### Simplifying Age
 # Create the `Young` boolean feature indicating whether the passenger falls in the youngest two MICE age quintiles (`AgeBin_Code < 2`, roughly $\le 26$ years old, ~41% of passengers).
 
 # %%
-simple_train_df["Young"] = (simple_train_df["AgeBin_Code"] < 2).astype(int)
-simple_test_df["Young"] = (simple_test_df["AgeBin_Code"] < 2).astype(int)
-
-simple_train_df = simple_train_df.drop(columns=["AgeBin_Code"])
-simple_test_df = simple_test_df.drop(columns=["AgeBin_Code"])
+young_expr = (pl.col("AgeBin_Code") < 2).cast(pl.Int64).alias("Young")
+simple_train_df = simple_train_df.with_columns(young_expr).drop("AgeBin_Code")
+simple_test_df = simple_test_df.with_columns(young_expr).drop("AgeBin_Code")
 
 # %% [markdown]
 # #### Merging Pclass and Sex
 # Combine `Pclass` and `Sex` into a 6-level interaction feature and create `k - 1 = 5` non-collinear dummy indicators (`drop_first=True`).
 
 # %%
-for df in (simple_train_df, simple_test_df):
-    df["Pclass_Sex"] = (
-        "P" + df["Pclass"].astype(str) + "_" + df["Sex"].map({0: "Male", 1: "Female"})
-    )
+pclass_sex_expr = pl.format(
+    "P{}_{}",
+    pl.col("Pclass"),
+    pl.col("Sex").replace_strict({0: "Male", 1: "Female"}, return_dtype=pl.String),
+).alias("Pclass_Sex")
 
-simple_train_df = pd.get_dummies(
-    simple_train_df.drop(columns=["Pclass", "Sex"]), columns=["Pclass_Sex"], drop_first=True
+simple_train_df = encode_dummies(
+    simple_train_df.with_columns(pclass_sex_expr).drop("Pclass", "Sex"),
+    "Pclass_Sex",
+    drop_first=True,
 )
-simple_test_df = pd.get_dummies(
-    simple_test_df.drop(columns=["Pclass", "Sex"]), columns=["Pclass_Sex"], drop_first=True
+simple_test_df = encode_dummies(
+    simple_test_df.with_columns(pclass_sex_expr).drop("Pclass", "Sex"),
+    "Pclass_Sex",
+    drop_first=True,
 )
 
 # %%
-simple_train_df.sample(5, random_state=0)
+simple_train_df.sample(5, seed=0)
 
 # %% [markdown]
 # ### 6.2. Data formatting
 # Separate our compact `X_simple`, `y_simple`, and aligned `X_test_simple` (scaling remains encapsulated inside each `Pipeline`).
 
 # %%
-X_simple = simple_train_df.drop(columns=["Survived"])
+X_simple = simple_train_df.drop("PassengerId", "Survived")
 y_simple = simple_train_df["Survived"]
-X_test_simple = simple_test_df.reindex(columns=X_simple.columns, fill_value=False)
+X_test_simple = align_columns(simple_test_df, X_simple.columns, fill_value=False)
 
 # %% [markdown]
 # ### 6.3. Hyper-parameter tuning and ensemble methods
@@ -2717,15 +2904,17 @@ print("-" * 15)
 # Prepare the final test-set predictions from the simplified ensemble.
 
 # %%
-simple_predictions = pd.Series(
-    simple_grid_soft.predict(X_test_simple).astype(int), index=X_test_simple.index, name="Survived"
+simple_predictions = pl.Series("Survived", simple_grid_soft.predict(X_test_simple).astype(int))
+print(
+    "Predicted Test Survival Distribution:\n",
+    simple_predictions.value_counts(normalize=True).sort("Survived"),
 )
-print("Predicted Test Survival Distribution:\n", simple_predictions.value_counts(normalize=True))
-submit = simple_predictions.to_frame()
-# submit.to_csv("../output/submission.csv", index=True)
+submit = pl.DataFrame({"PassengerId": test_passenger_ids, "Survived": simple_predictions})
+# submit.write_csv("../output/submission.csv")
 
 # %% [markdown]
 # ## Changelog
+# * **v3:** Migrated data manipulation and feature engineering from `pandas` to `polars`.
 # * **v2:** Modernized for Python 3.14; replaced sample-vector JSD with bootstrap histogram/PMF JSD; fixed 1-way ANOVA (`Continuous ~ C(Group)`) and $\chi^2$ categorical analysis; eliminated train-test and pre-CV scaling leakage via `IterativeImputer` (MICE), `Pipeline(StandardScaler(), ...)`, and `StratifiedShuffleSplit`; updated external references.
 # * **v1:** Initial submission.
 
