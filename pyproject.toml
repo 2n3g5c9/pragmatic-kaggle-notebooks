@@ -23,7 +23,7 @@ dependencies = [
     "matplotlib>=3.10.0",
     "notebook>=7.5.0",
     "numpy>=2.3.3",
-    "pandas>=3.0.0",
+    "polars>=2.2.0",
     "scikit-learn>=1.8.0",
     "scipy>=1.16.0",
     "seaborn>=0.13.2",
@@ -61,7 +61,6 @@ select = [
     "B",    # flake8-bugbear
     "SIM",  # flake8-simplify
     "NPY",  # NumPy-specific rules
-    "PD",   # pandas-vet
     "PERF", # Perflint
     "RUF",  # Ruff-specific rules
 ]
