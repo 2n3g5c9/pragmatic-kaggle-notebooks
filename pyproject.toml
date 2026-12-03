@@ -83,3 +83,4 @@ exclude = [
 
 [tool.ty.environment]
 python-version = "3.14"
+extra-paths = ["titanic-machine-learning-from-disaster/notebook"]

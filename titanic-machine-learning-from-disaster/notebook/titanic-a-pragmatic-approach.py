@@ -36,6 +36,12 @@
 # * [**Step 4:** Building a leakage-free preprocessing & feature pipeline](#step4)
 # * [**Step 5:** Modeling, ablation, nested CV, ensembling & error analysis](#step5)
 # * [**Step 6:** Group-level domain signal, final verification & submission](#step6)
+# * [**Conclusions & Changelog**](#conclusions)
+#
+# > **Results at a Glance**
+# > * **Data & split overlap:** `891` labeled training passengers and `418` test passengers (`36.4%` of test rows share a `Ticket` with at least one training passenger).
+# > * **Strictly inductive nested 5x5 CV (27 engineered features, 7 models across 4 families):** `82.7%` Soft Voting accuracy (`0.867` AUC, `0.124` Brier), with compact domain features outperforming sparse `Deck`/`TicketPrefix` expansions across every model family.
+# > * **Group-aware nested 5x5 CV (+ fold-isolated Woman-Child-Group survival):** `84.9%` Soft Voting accuracy (`0.883` AUC, `0.114` Brier — tied for lowest Brier overall and highest AUC among ensembles), selected for final submission (`36.8%` predicted test survival vs. `38.4%` training survival).
 
 # %% [markdown]
 # ## Step 1: Defining the problem <a id="step1"></a>
@@ -99,48 +105,34 @@ else:
 # %% [markdown]
 # ## Step 3: Performing exploratory data analysis <a id="step3"></a>
 #
-# ### 3.1. Import libraries & visualization theme
-# **Data manipulation** is `polars`-based, **visualization** is `matplotlib`/`seaborn`-based, and **modeling** combines `scikit-learn` with `xgboost`, `lightgbm`, and `catboost`. Warnings remain enabled (no global suppression) so convergence or API issues surface immediately.
+# ### 3.1. Import libraries, display settings & visualization theme
+# **Data manipulation** is `polars`-based, **visualization** is `matplotlib`/`seaborn`-based, and **modeling** combines `scikit-learn` with `xgboost`, `lightgbm`, and `catboost`. Reusable editorial chart builders and statistical utilities live in [`titanic_helpers/`](./titanic_helpers/) so the notebook stays focused on analysis and modeling. Warnings remain enabled (no global suppression) so convergence or API issues surface immediately.
 
 # %%
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import catboost
 import IPython
 import lightgbm as lgb
 import matplotlib
-import matplotlib.pyplot as plt
 import numpy as np
 import polars as pl
 import scipy as sp
-import seaborn as sns
 import sklearn
 import xgboost
 from catboost import CatBoostClassifier
-from matplotlib.artist import Artist
-from matplotlib.axes import Axes
-from matplotlib.colors import LinearSegmentedColormap
-from matplotlib.figure import Figure
-from matplotlib.layout_engine import ConstrainedLayoutEngine
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
-from matplotlib.ticker import FuncFormatter, PercentFormatter
-from scipy.stats import chi2_contingency, ks_2samp
+from scipy.stats import ks_2samp
 from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.calibration import CalibratedClassifierCV, calibration_curve
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier, StackingClassifier, VotingClassifier
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401
 from sklearn.impute import IterativeImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (
-    accuracy_score,
-    brier_score_loss,
-    confusion_matrix,
-    roc_auc_score,
-)
+from sklearn.metrics import accuracy_score, brier_score_loss, roc_auc_score
 from sklearn.model_selection import (
     GridSearchCV,
     RepeatedStratifiedKFold,
@@ -153,7 +145,33 @@ from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.svm import SVC
+from titanic_helpers import (
+    apply_editorial_theme,
+    cramers_v,
+    eta_squared,
+    plot_ablation_progression,
+    plot_baseline_cv_comparison,
+    plot_effect_size_comparison,
+    plot_fare_transformation,
+    plot_missingness_comparison,
+    plot_numerical_correlations,
+    plot_oof_diagnostics,
+    plot_permutation_importance,
+    plot_sex_pclass_age_interaction,
+    plot_survival_distributions,
+    plot_survival_overview_grid,
+    summarize_dataset_schema,
+)
 from xgboost import XGBClassifier
+
+# Render Polars tables cleanly without clipping columns or cluttering headers
+pl.Config.set_tbl_cols(20)
+pl.Config.set_tbl_rows(20)
+pl.Config.set_fmt_str_lengths(80)
+pl.Config.set_tbl_width_chars(140)
+pl.Config.set_tbl_hide_dataframe_shape(True)
+pl.Config.set_tbl_hide_column_data_types(True)
+apply_editorial_theme()
 
 print("Runtime & library versions:")
 print("-" * 28)
@@ -168,467 +186,6 @@ print(f"CatBoost:     {catboost.__version__}")
 print(f"Matplotlib:   {matplotlib.__version__}")
 print(f"IPython:      {IPython.__version__}")
 print("\nInput directory:", ", ".join(p.name for p in sorted(input_dir.iterdir())))
-
-# %%
-# Crisp Modern Editorial design system & reusable plotting helpers
-COLORS = {
-    "canvas": "#FFFFFF",
-    "surface": "#F8FAFC",
-    "track": "#F1F5F9",
-    "grid": "#EEF2F6",
-    "spine": "#CBD5E1",
-    "muted": "#64748B",
-    "slate": "#334155",
-    "ink": "#0F172A",
-    "train": "#1D4ED8",
-    "train_soft": "#DBEAFE",
-    "test": "#B45309",
-    "test_soft": "#FEF3C7",
-    "survived": "#0F766E",
-    "survived_soft": "#CCFBF1",
-    "perished": "#94A3B8",
-    "perished_dark": "#475569",
-    "missing": "#DC2626",
-    "present": "#F1F5F9",
-    "accent": "#4F46E5",
-}
-
-CORR_CMAP = LinearSegmentedColormap.from_list(
-    "editorial_diverging",
-    ["#B91C1C", "#F87171", "#F8FAFC", "#5EEAD4", "#0F766E"],
-)
-CONFUSION_CMAP = LinearSegmentedColormap.from_list(
-    "editorial_cobalt",
-    ["#F8FAFC", "#DBEAFE", "#93C5FD", "#3B82F6", "#1D4ED8"],
-)
-
-SURVIVAL_LABELS = {0: "Did not survive", 1: "Survived"}
-EMBARKED_LABELS = {"S": "Southampton", "C": "Cherbourg", "Q": "Queenstown"}
-SEX_LABELS = {"male": "Male", "female": "Female"}
-PCLASS_LABELS = {1: "1st Class", 2: "2nd Class", 3: "3rd Class"}
-MODEL_LABELS = {
-    "XGBoost": "XGBoost",
-    "LogisticRegression": "Logistic Regression",
-    "LightGBM": "LightGBM",
-    "CatBoost": "CatBoost",
-    "RandomForest": "Random Forest",
-    "CalibratedSVC": "Calibrated SVC",
-    "KNeighbors": "K-Nearest Neighbors",
-}
-MODEL_FAMILIES = {
-    "XGBoost": "Tree",
-    "LogisticRegression": "Linear",
-    "LightGBM": "Tree",
-    "CatBoost": "Tree",
-    "RandomForest": "Tree",
-    "CalibratedSVC": "Kernel",
-    "KNeighbors": "Distance",
-}
-
-sns.set_theme(
-    style="white",
-    rc={
-        "figure.facecolor": COLORS["canvas"],
-        "axes.facecolor": COLORS["canvas"],
-        "figure.dpi": 200,
-        "savefig.dpi": 200,
-        "savefig.bbox": "tight",
-        "savefig.pad_inches": 0.22,
-        "figure.figsize": (10.8, 4.4),
-        "font.family": "sans-serif",
-        "font.sans-serif": ["SF Pro Text", "Inter", "IBM Plex Sans", "Arial", "DejaVu Sans"],
-        "text.color": COLORS["ink"],
-        "axes.labelcolor": COLORS["slate"],
-        "axes.titlecolor": COLORS["ink"],
-        "axes.titlesize": 10.2,
-        "axes.titleweight": "semibold",
-        "axes.titlepad": 10,
-        "axes.labelsize": 9.3,
-        "axes.labelweight": "medium",
-        "axes.labelpad": 8,
-        "xtick.labelsize": 8.9,
-        "ytick.labelsize": 8.9,
-        "xtick.color": COLORS["slate"],
-        "ytick.color": COLORS["slate"],
-        "xtick.major.size": 0,
-        "ytick.major.size": 0,
-        "xtick.major.pad": 6,
-        "ytick.major.pad": 6,
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "axes.edgecolor": COLORS["spine"],
-        "axes.linewidth": 0.75,
-        "axes.axisbelow": True,
-        "grid.color": COLORS["grid"],
-        "grid.linewidth": 0.7,
-        "grid.alpha": 1.0,
-        "legend.frameon": False,
-        "legend.fontsize": 8.8,
-        "legend.title_fontsize": 8.8,
-    },
-)
-
-
-def style_ax(
-    ax: Axes,
-    *,
-    grid_axis: str | None = "y",
-    hide_left: bool = False,
-    hide_bottom: bool = False,
-) -> Axes:
-    """Apply crisp editorial spine and whisper-light grid styling to an Axes."""
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.spines["left"].set_visible(not hide_left)
-    ax.spines["bottom"].set_visible(not hide_bottom)
-    for side in ("left", "bottom"):
-        ax.spines[side].set_color(COLORS["spine"])
-        ax.spines[side].set_linewidth(0.75)
-    ax.set_axisbelow(True)
-    ax.grid(False)
-    if grid_axis in ("x", "y", "both"):
-        ax.grid(axis=grid_axis, color=COLORS["grid"], linewidth=0.7, alpha=1.0)
-    return ax
-
-
-def add_figure_header(
-    fig: Figure,
-    title: str,
-    subtitle: str | None = None,
-    *,
-    legend_handles: Sequence[Artist] | None = None,
-    legend_ncol: int | None = None,
-    left: float = 0.012,
-    extra_top_in: float = 0.0,
-) -> None:
-    """Reserve a uniform inch-scaled editorial header band (title, subtitle, optional legend)."""
-    _, fig_h = fig.get_size_inches()
-    has_sub = bool(subtitle)
-    has_leg = bool(legend_handles)
-
-    header_in = 0.42 + (0.28 if has_sub else 0.0) + (0.30 if has_leg else 0.0) + extra_top_in
-    body_top = max(0.55, 1.0 - header_in / fig_h)
-
-    engine = fig.get_layout_engine()
-    if isinstance(engine, ConstrainedLayoutEngine):
-        engine.set(rect=(0.0, 0.0, 1.0, body_top))
-
-    title_y = 1.0 - 0.04 / fig_h
-    fig.text(
-        left,
-        title_y,
-        title,
-        ha="left",
-        va="top",
-        fontsize=13.2,
-        fontweight="bold",
-        color=COLORS["ink"],
-    )
-
-    cursor_y = title_y - 0.29 / fig_h
-    if subtitle:
-        fig.text(
-            left,
-            cursor_y,
-            subtitle,
-            ha="left",
-            va="top",
-            fontsize=9.3,
-            fontweight="normal",
-            color=COLORS["muted"],
-        )
-        cursor_y -= 0.25 / fig_h
-
-    if legend_handles:
-        fig.legend(
-            handles=list(legend_handles),
-            loc="upper left",
-            bbox_to_anchor=(left - 0.004, cursor_y),
-            ncol=legend_ncol or len(legend_handles),
-            handlelength=1.25,
-            handletextpad=0.5,
-            columnspacing=1.4,
-            borderaxespad=0.0,
-            fontsize=8.8,
-        )
-
-
-def plot_survival_rate_ax(
-    ax: Axes,
-    dataset: pl.DataFrame,
-    feature: str,
-    *,
-    order: Sequence[Any] | None = None,
-    labels: Mapping[Any, str] | None = None,
-    title: str | None = None,
-    show_ylabel: bool = True,
-) -> float:
-    """Plot survival rate with capless 95% bootstrap CI whiskers and sample counts."""
-    valid = dataset.select(feature, "Survived").drop_nulls()
-    cats = list(order) if order is not None else sorted(valid[feature].unique().to_list())
-    stats = valid.group_by(feature).agg(
-        pl.col("Survived").mean().alias("mean"),
-        pl.len().alias("count"),
-    )
-    means_map = {cat: float(mean) for cat, mean in stats.select(feature, "mean").iter_rows()}
-    counts_map = {cat: int(cnt) for cat, cnt in stats.select(feature, "count").iter_rows()}
-    baseline = float(valid.select(pl.col("Survived").mean()).item())
-
-    bar_colors = [
-        COLORS["survived"] if means_map.get(c, 0.0) >= baseline else COLORS["perished"]
-        for c in cats
-    ]
-    bar_width = 0.42 if len(cats) <= 2 else (0.50 if len(cats) == 3 else 0.58)
-
-    sns.barplot(
-        data=valid.to_dict(as_series=False),
-        x=feature,
-        y="Survived",
-        order=cats,
-        hue=feature,
-        hue_order=cats,
-        palette=bar_colors,
-        saturation=1.0,
-        legend=False,
-        errorbar=("ci", 95),
-        seed=0,
-        err_kws={"color": COLORS["ink"], "linewidth": 1.7, "alpha": 0.58},
-        capsize=0,
-        width=bar_width,
-        edgecolor=COLORS["canvas"],
-        linewidth=0.6,
-        ax=ax,
-    )
-
-    ci_tops: dict[int, float] = {}
-    for line in ax.lines:
-        xdata = np.asarray(line.get_xdata(), dtype=float)
-        ydata = np.asarray(line.get_ydata(), dtype=float)
-        if xdata.size == 0 or not np.any(np.isfinite(xdata)) or not np.any(np.isfinite(ydata)):
-            continue
-        idx = round(float(np.nanmean(xdata)))
-        if 0 <= idx < len(cats):
-            ci_tops[idx] = max(ci_tops.get(idx, 0.0), float(np.nanmax(ydata)))
-
-    ax.axhline(
-        baseline,
-        color=COLORS["muted"],
-        linestyle=(0, (4, 3)),
-        linewidth=1.0,
-        alpha=0.85,
-        zorder=1,
-    )
-
-    for idx, cat in enumerate(cats):
-        rate = means_map.get(cat, 0.0)
-        top = max(rate, ci_tops.get(idx, rate))
-        label_y = min(top + 0.025, 1.07)
-        if baseline - 0.07 < label_y < baseline + 0.02:
-            label_y = baseline + 0.028
-        ax.text(
-            idx,
-            label_y,
-            f"{rate:.1%}",
-            ha="center",
-            va="bottom",
-            fontsize=8.5,
-            fontweight="semibold" if rate >= baseline else "medium",
-            color=COLORS["ink"] if rate >= baseline else COLORS["slate"],
-            zorder=5,
-        )
-
-    tick_labels = [
-        f"{labels[c] if labels and c in labels else c}\n(n={counts_map.get(c, 0):,})" for c in cats
-    ]
-    ax.set_xticks(range(len(cats)))
-    ax.set_xticklabels(tick_labels)
-    ax.set_ylim(0, 1.16)
-    ax.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
-    ax.yaxis.set_major_formatter(PercentFormatter(xmax=1))
-    ax.set_xlabel("")
-    ax.set_ylabel("Survival rate (95% CI)" if show_ylabel else "")
-    ax.set_title(title or feature, loc="left", pad=9, color=COLORS["slate"])
-    style_ax(ax, grid_axis="y", hide_left=True)
-    return baseline
-
-
-def plot_survival_distributions(
-    dataset: pl.DataFrame,
-    feature: str,
-    *,
-    xlabel: str | None = None,
-) -> None:
-    """Compare a continuous feature's normalized density by survival status on a single canvas."""
-    valid = dataset.select(feature, "Survived").drop_nulls()
-    perished_vals = valid.filter(pl.col("Survived") == 0)[feature].to_numpy()
-    survived_vals = valid.filter(pl.col("Survived") == 1)[feature].to_numpy()
-    med_perished = float(np.median(perished_vals))
-    med_survived = float(np.median(survived_vals))
-
-    fig, ax = plt.subplots(figsize=(10.6, 4.3), constrained_layout=True)
-
-    # Highlight non-monotonic child-survival regime when plotting Age
-    if feature == "Age":
-        ax.axvspan(0, 12, color=COLORS["survived_soft"], alpha=0.42, zorder=0)
-        ax.axvline(12, color=COLORS["survived"], linestyle=":", linewidth=1.0, alpha=0.75, zorder=2)
-
-    sns.kdeplot(
-        perished_vals,
-        ax=ax,
-        color=COLORS["perished_dark"],
-        fill=True,
-        alpha=0.14,
-        linewidth=2.0,
-        bw_adjust=0.85,
-        clip=(0, None),
-        zorder=3,
-    )
-    sns.kdeplot(
-        survived_vals,
-        ax=ax,
-        color=COLORS["survived"],
-        fill=True,
-        alpha=0.18,
-        linewidth=2.2,
-        bw_adjust=0.85,
-        clip=(0, None),
-        zorder=4,
-    )
-
-    ax.axvline(
-        med_survived,
-        color=COLORS["muted"],
-        linestyle=(0, (4, 3)),
-        linewidth=1.0,
-        alpha=0.85,
-        zorder=2,
-    )
-
-    ymax = ax.get_ylim()[1]
-    ax.set_ylim(0, ymax * 1.16)
-    top_y = ax.get_ylim()[1]
-
-    if feature == "Age":
-        child_rate = float(
-            valid.filter(pl.col("Age") <= 12).select(pl.col("Survived").mean()).item()
-        )
-        ya_rate = float(
-            valid.filter((pl.col("Age") >= 19) & (pl.col("Age") <= 26))
-            .select(pl.col("Survived").mean())
-            .item()
-        )
-        ax.text(
-            6.0,
-            top_y * 0.94,
-            f"Children (≤12)\n{child_rate:.1%} survived",
-            ha="center",
-            va="top",
-            fontsize=8.4,
-            fontweight="semibold",
-            color=COLORS["survived"],
-        )
-        ax.text(
-            med_survived + 1.4,
-            top_y * 0.94,
-            f"Identical medians ({med_survived:.0f} yr)\n"
-            f"Young adults 19\u201326: {ya_rate:.1%} survived",
-            ha="left",
-            va="top",
-            fontsize=8.3,
-            color=COLORS["muted"],
-        )
-        ax.set_xlim(0, 82)
-    else:
-        ax.text(
-            med_survived,
-            top_y * 0.94,
-            f"  Medians: {med_perished:.1f} vs. {med_survived:.1f}",
-            ha="left",
-            va="top",
-            fontsize=8.4,
-            color=COLORS["muted"],
-        )
-
-    ax.set_xlabel(f"{xlabel or feature} (years)" if feature == "Age" else (xlabel or feature))
-    ax.set_ylabel("Normalized density")
-    style_ax(ax, grid_axis="y", hide_left=True)
-
-    handles = [
-        Line2D(
-            [0],
-            [0],
-            color=COLORS["survived"],
-            linewidth=2.2,
-            label=f"Survived (n = {len(survived_vals):,})",
-        ),
-        Line2D(
-            [0],
-            [0],
-            color=COLORS["perished_dark"],
-            linewidth=2.0,
-            label=f"Did not survive (n = {len(perished_vals):,})",
-        ),
-    ]
-    add_figure_header(
-        fig,
-        f"{xlabel or feature} Alone Masks a Sharp Child-Survival Advantage"
-        if feature == "Age"
-        else f"{xlabel or feature} Density by Survival Status",
-        (
-            "Overlaid kernel densities by outcome · "
-            "Identical medians hide the ≤12 spike and 19\u201326 dip"
-        )
-        if feature == "Age"
-        else "Overlaid normalized kernel density estimates by survival outcome",
-        legend_handles=handles,
-    )
-
-
-def pairwise_corr(dataset: pl.DataFrame, columns: Sequence[str]) -> pl.DataFrame:
-    """Compute a pairwise Pearson correlation matrix ignoring nulls per pair."""
-    pairs = [(row, col) for row in columns for col in columns]
-    values = dataset.select([pl.corr(row, col).alias(f"{row}__{col}") for row, col in pairs]).row(0)
-    lookup = dict(zip(pairs, values, strict=True))
-    return pl.DataFrame(
-        {
-            "feature": list(columns),
-            **{col: [float(lookup[(row, col)]) for row in columns] for col in columns},
-        }
-    )
-
-
-def cramers_v(dataset: pl.DataFrame, col_a: str, col_b: str) -> float:
-    """Compute Cramer's V effect size (0..1) for two categorical or discrete columns."""
-    valid = dataset.select(col_a, col_b).drop_nulls()
-    rows = sorted(valid[col_a].unique().to_list())
-    cols = sorted(valid[col_b].unique().to_list())
-    counts = {
-        (r, c): int(cnt)
-        for r, c, cnt in valid.group_by(col_a, col_b).len().select(col_a, col_b, "len").iter_rows()
-    }
-    table = np.array([[counts.get((r, c), 0) for c in cols] for r in rows], dtype=float)
-    chi2 = float(chi2_contingency(table, correction=False).statistic)
-    n = float(table.sum())
-    denom = n * max(min(table.shape) - 1, 1)
-    return float(np.sqrt(chi2 / denom)) if denom > 0 else 0.0
-
-
-def eta_squared(dataset: pl.DataFrame, group_col: str, value_col: str) -> float:
-    """Compute one-way ANOVA effect size (eta-squared = SS_between / SS_total)."""
-    valid = dataset.select(group_col, value_col).drop_nulls()
-    grand_mean = float(valid.select(pl.col(value_col).mean()).item())
-    ss_total = float(valid.select(((pl.col(value_col) - grand_mean) ** 2).sum()).item())
-    if ss_total == 0.0:
-        return 0.0
-    group_stats = valid.group_by(group_col).agg(
-        pl.len().alias("n"),
-        pl.col(value_col).mean().alias("mu"),
-    )
-    ss_between = float(
-        group_stats.select((pl.col("n") * (pl.col("mu") - grand_mean) ** 2).sum()).item()
-    )
-    return ss_between / ss_total
-
 
 # %% [markdown]
 # ### 3.2. Meet the data
@@ -661,132 +218,22 @@ print(
 train_df.sample(10, seed=0)
 
 # %%
-train_df.describe()
+# Compact side-by-side schema, missingness, cardinality & distribution summary
+summarize_dataset_schema(train_df, test_df)
 
 # %%
-test_df.describe()
-
-# %%
-# Missing data summary across Train and Test side by side
-feature_cols_raw = [c for c in test_df.columns if c != "PassengerId"]
-missing_summary = pl.DataFrame(
-    {
-        "Feature": feature_cols_raw,
-        "Train Nulls": [int(train_df[c].null_count()) for c in feature_cols_raw],
-        "Train %": [
-            round(int(train_df[c].null_count()) / len(train_df) * 100, 2) for c in feature_cols_raw
-        ],
-        "Test Nulls": [int(test_df[c].null_count()) for c in feature_cols_raw],
-        "Test %": [
-            round(int(test_df[c].null_count()) / len(test_df) * 100, 2) for c in feature_cols_raw
-        ],
-    }
-)
-display_missing = missing_summary.filter((pl.col("Train Nulls") > 0) | (pl.col("Test Nulls") > 0))
-print("Columns with missing values:")
-print(display_missing)
-
-incomplete_rows = (
-    missing_summary.filter((pl.col("Train Nulls") > 0) | (pl.col("Test Nulls") > 0))
-    .with_columns(
-        (pl.col("Train Nulls") / len(train_df)).alias("train_rate"),
-        (pl.col("Test Nulls") / len(test_df)).alias("test_rate"),
-    )
-    .with_columns(pl.max_horizontal("train_rate", "test_rate").alias("max_rate"))
-    .sort("max_rate", descending=True)
-)
-n_complete = len(feature_cols_raw) - len(incomplete_rows)
-
-fig, ax = plt.subplots(figsize=(10.5, 3.8), constrained_layout=True)
-y_pos = np.arange(len(incomplete_rows))
-bar_h = 0.30
-feats = incomplete_rows["Feature"].to_list()
-tr_rates = incomplete_rows["train_rate"].to_numpy()
-te_rates = incomplete_rows["test_rate"].to_numpy()
-tr_cnts = incomplete_rows["Train Nulls"].to_list()
-te_cnts = incomplete_rows["Test Nulls"].to_list()
-
-# Whisper-light 100% background tracks
-ax.barh(y_pos - bar_h / 2 - 0.02, np.ones_like(tr_rates), height=bar_h, color=COLORS["track"])
-ax.barh(y_pos + bar_h / 2 + 0.02, np.ones_like(te_rates), height=bar_h, color=COLORS["track"])
-
-ax.barh(
-    y_pos - bar_h / 2 - 0.02,
-    tr_rates,
-    height=bar_h,
-    color=COLORS["train"],
-    linewidth=0,
-    zorder=3,
-)
-ax.barh(
-    y_pos + bar_h / 2 + 0.02,
-    te_rates,
-    height=bar_h,
-    color=COLORS["test"],
-    linewidth=0,
-    zorder=3,
-)
-
-for idx, (tr_r, te_r, tr_c, te_c) in enumerate(
-    zip(tr_rates, te_rates, tr_cnts, te_cnts, strict=True)
-):
-    tr_txt = f"{tr_r:.1%}  ({tr_c:,})" if tr_c > 0 else "0%"
-    te_txt = f"{te_r:.1%}  ({te_c:,})" if te_c > 0 else "0%"
-    ax.text(
-        tr_r + 0.014,
-        idx - bar_h / 2 - 0.02,
-        tr_txt,
-        ha="left",
-        va="center",
-        fontsize=8.5,
-        fontweight="semibold" if tr_c > 0 else "normal",
-        color=COLORS["train"] if tr_c > 0 else COLORS["muted"],
-    )
-    ax.text(
-        te_r + 0.014,
-        idx + bar_h / 2 + 0.02,
-        te_txt,
-        ha="left",
-        va="center",
-        fontsize=8.5,
-        fontweight="semibold" if te_c > 0 else "normal",
-        color=COLORS["test"] if te_c > 0 else COLORS["muted"],
-    )
-
-ax.set_yticks(y_pos)
-ax.set_yticklabels(feats, fontweight="medium", color=COLORS["ink"])
-ax.invert_yaxis()
-ax.set_xlim(0, 1.02)
-ax.set_xticks([0.0, 0.25, 0.50, 0.75, 1.0])
-ax.xaxis.set_major_formatter(PercentFormatter(xmax=1))
-ax.set_xlabel("Share of missing rows")
-style_ax(ax, grid_axis="x", hide_bottom=True)
-
-add_figure_header(
-    fig,
-    "Missingness Profiles Match Closely Across Splits",
-    (
-        f"Features with missing values in Train (n = {len(train_df):,}) vs. "
-        f"Test (n = {len(test_df):,}) · All {n_complete} other features are 100% complete"
-    ),
-    legend_handles=[
-        Patch(facecolor=COLORS["train"], label=f"Train (n = {len(train_df):,})"),
-        Patch(facecolor=COLORS["test"], label=f"Test (n = {len(test_df):,})"),
-    ],
-)
+plot_missingness_comparison(train_df, test_df)
 
 # %% [markdown]
 # Missingness profiles match closely across splits: `Cabin` is missing for ~77-78% of passengers, `Age` for ~20%, `Embarked` for 2 training rows, and `Fare` for 1 test row (`PassengerId = 1044`, a 3rd-class solo passenger from Southampton).
 
 # %% [markdown]
 # ### 3.3. Train vs. Test covariate shift: adversarial validation & effect sizes
-# Earlier iterations compared train vs. test by:
-# 1. Computing plug-in histogram **Jensen-Shannon divergence (JSD)** across Freedman-Diaconis bins (120 bins for `Fare` vs. 6 discrete bins after binning)—which conflates **bin count** with distribution shift because finite-sample JSD scales with $K / N$;
-# 2. Running 15+ separate $\chi^2$ $p$-value tests on $N = 891$ (train) vs. $N = 418$ (test)—where losing half the sample size flips borderline $p$-values across $0.05$ even without genuine shift.
+# On a small dataset ($N_{\text{train}} = 891$, $N_{\text{test}} = 418$), comparing splits with plug-in binned Jensen-Shannon divergence conflates bin count with shift (finite-sample JSD scales with $K / N$), and running 15+ separate $\chi^2$ $p$-value tests loses power on the smaller test split.
 #
-# Instead, we test covariate shift cleanly in two complementary ways:
+# Instead, we test covariate shift with two scale-invariant checks:
 # * **Adversarial validation:** train a cross-validated classifier to distinguish `train` from `test` rows (excluding `PassengerId`). ROC-AUC near `0.50` confirms the splits follow essentially the same feature distribution.
-# * **Scale-invariant marginal & association checks:** two-sample Kolmogorov-Smirnov (KS) tests for numerical features, plus side-by-side **effect sizes** (ANOVA $\eta^2$ for categorical-vs-continuous pairs, Cramér's $V$ for categorical pairs) which do not shrink mechanically with $N$.
+# * **Marginal & association checks:** two-sample Kolmogorov-Smirnov (KS) tests for numerical features, plus side-by-side **effect sizes** (ANOVA $\eta^2$ for categorical-vs-continuous pairs, Cramér's $V$ for categorical pairs), which do not shrink mechanically with $N$.
 
 # %%
 # 1. Adversarial validation: can a model tell Train from Test?
@@ -832,7 +279,6 @@ for col in ["Age", "Fare", "SibSp", "Parch"]:
             "KS p-value": round(float(stat.pvalue), 4),
         }
     )
-print("\nTwo-sample KS test (Train vs. Test marginal distributions):")
 pl.DataFrame(ks_rows)
 
 # %%
@@ -873,139 +319,7 @@ for col_a, col_b in [
     )
 
 assoc_df = pl.DataFrame(assoc_rows)
-print(assoc_df)
-
-# Compact visual check of Train vs. Test effect sizes, grouped and sorted by strength
-eta_block = (
-    assoc_df.filter(pl.col("Metric") == "ANOVA eta^2")
-    .with_columns(pl.max_horizontal("Train", "Test").alias("_ord"))
-    .sort("_ord", descending=True)
-)
-v_block = (
-    assoc_df.filter(pl.col("Metric") == "Cramer's V")
-    .with_columns(pl.max_horizontal("Train", "Test").alias("_ord"))
-    .sort("_ord", descending=True)
-)
-
-fig, ax = plt.subplots(figsize=(10.5, 5.4), constrained_layout=True)
-
-y_ticks: list[float] = []
-y_labels: list[str] = []
-tr_pts: list[float] = []
-te_pts: list[float] = []
-pt_ys: list[float] = []
-
-section_specs = [
-    ("ANOVA η²  (Categorical → Continuous)", eta_block, 0.0),
-    ("Cramér's V  (Categorical ↔ Categorical)", v_block, len(eta_block) + 1.25),
-]
-for sec_title, block, y_start in section_specs:
-    ax.text(
-        0.0,
-        y_start - 0.58,
-        sec_title,
-        ha="left",
-        va="bottom",
-        fontsize=8.3,
-        fontweight="semibold",
-        color=COLORS["muted"],
-    )
-    for offset, (pair_str, tr_v, te_v) in enumerate(
-        block.select("Pair", "Train", "Test").iter_rows()
-    ):
-        y = y_start + offset
-        clean_pair = pair_str.replace("<->", "↔").replace("->", "→")
-        y_ticks.append(y)
-        y_labels.append(clean_pair)
-        pt_ys.append(y)
-        tr_pts.append(float(tr_v))
-        te_pts.append(float(te_v))
-
-pt_y_arr = np.array(pt_ys)
-tr_arr = np.array(tr_pts)
-te_arr = np.array(te_pts)
-
-# Subtle full-row guide rails and dumbbell connectors
-ax.hlines(pt_y_arr, 0.0, 0.42, color=COLORS["grid"], linewidth=0.75, zorder=1)
-ax.hlines(
-    pt_y_arr,
-    np.minimum(tr_arr, te_arr),
-    np.maximum(tr_arr, te_arr),
-    color=COLORS["spine"],
-    linewidth=2.6,
-    zorder=2,
-)
-ax.scatter(
-    tr_arr,
-    pt_y_arr,
-    color=COLORS["train"],
-    s=78,
-    edgecolors=COLORS["canvas"],
-    linewidths=1.3,
-    zorder=4,
-)
-ax.scatter(
-    te_arr,
-    pt_y_arr,
-    color=COLORS["test"],
-    s=78,
-    edgecolors=COLORS["canvas"],
-    linewidths=1.3,
-    zorder=4,
-)
-
-for y, tr_v, te_v in zip(pt_ys, tr_pts, te_pts, strict=True):
-    gap = abs(tr_v - te_v)
-    if gap >= 0.045:
-        ax.text(
-            max(tr_v, te_v) + 0.010,
-            y,
-            f"Δ {gap:.2f}",
-            ha="left",
-            va="center",
-            fontsize=8.0,
-            color=COLORS["muted"],
-        )
-
-ax.set_yticks(y_ticks)
-ax.set_yticklabels(y_labels, color=COLORS["ink"])
-ax.set_ylim(max(y_ticks) + 0.7, -1.05)
-ax.set_xlim(-0.01, 0.435)
-ax.set_xlabel("Effect size  (0 = independent, 1 = perfect association)")
-style_ax(ax, grid_axis="x", hide_left=True, hide_bottom=True)
-
-add_figure_header(
-    fig,
-    "Feature-Feature Associations Hold Steady Across Splits",
-    (
-        "Scale-invariant effect sizes in Train vs. Test · "
-        "Strong Pclass → Fare link supports conditional imputation"
-    ),
-    legend_handles=[
-        Line2D(
-            [0],
-            [0],
-            marker="o",
-            linestyle="None",
-            markersize=7.2,
-            markerfacecolor=COLORS["train"],
-            markeredgecolor=COLORS["canvas"],
-            markeredgewidth=1.0,
-            label=f"Train (n = {len(train_df):,})",
-        ),
-        Line2D(
-            [0],
-            [0],
-            marker="o",
-            linestyle="None",
-            markersize=7.2,
-            markerfacecolor=COLORS["test"],
-            markeredgecolor=COLORS["canvas"],
-            markeredgewidth=1.0,
-            label=f"Test (n = {len(test_df):,})",
-        ),
-    ],
-)
+plot_effect_size_comparison(assoc_df, len(train_df), len(test_df))
 
 # %% [markdown]
 # **Takeaway:** Adversarial validation ROC-AUC is `~0.54`, all marginal KS tests are non-significant ($p > 0.10$), and feature-feature effect sizes track closely across train and test (with `Pclass -> Fare` at $\eta^2 \approx 0.35\text{-}0.39$, which directly supports conditioning `Fare` imputation on `Pclass` rather than using the global median).
@@ -1019,109 +333,37 @@ add_figure_header(
 # 4. **Categorical & missingness signals:** `Sex`, `Pclass`, `Embarked`, `HasCabin`, and honorific `Title`.
 
 # %%
-# Numerical correlation lower-triangle heatmaps (matched cell scale + single shared colorbar)
-fig, (ax1, ax2, cax) = plt.subplots(
-    1,
-    3,
-    figsize=(10.6, 4.7),
-    gridspec_kw={"width_ratios": [1.0, 1.0, 0.045]},
-    constrained_layout=True,
-)
-
-train_num_cols = ["Age", "Fare", "Parch", "SibSp", "Survived"]
-test_num_cols = ["Age", "Fare", "Parch", "SibSp"]
-corr_train = pairwise_corr(train_df, train_num_cols)
-corr_test = pairwise_corr(test_df, test_num_cols)
-
-corr_train_lower = corr_train.drop("feature").to_numpy()[1:, :-1]
-mask_train = np.triu(np.ones_like(corr_train_lower, dtype=bool), k=1)
-
-# Embed Test's 3x3 lower triangle into a matching 4x4 grid so cell sizes and row baselines align
-corr_test_padded = np.full((4, 4), np.nan, dtype=float)
-corr_test_padded[:3, :3] = corr_test.drop("feature").to_numpy()[1:, :-1]
-mask_test_padded = np.ones((4, 4), dtype=bool)
-mask_test_padded[:3, :3] = np.triu(np.ones((3, 3), dtype=bool), k=1)
-
-heatmap_kws: dict[str, Any] = {
-    "cmap": CORR_CMAP,
-    "vmin": -0.5,
-    "vmax": 0.5,
-    "center": 0.0,
-    "square": True,
-    "linewidths": 3.0,
-    "linecolor": COLORS["canvas"],
-    "annot": True,
-    "fmt": "+.2f",
-    "annot_kws": {"size": 9.8, "weight": "semibold"},
-}
-
-sns.heatmap(
-    corr_train_lower,
-    ax=ax1,
-    mask=mask_train,
-    xticklabels=train_num_cols[:-1],
-    yticklabels=train_num_cols[1:],
-    cbar=False,
-    **heatmap_kws,
-)
-ax1.set_title(f"Train Set  (n = {len(train_df):,})", loc="left", color=COLORS["slate"])
-ax1.tick_params(axis="y", rotation=0)
-
-sns.heatmap(
-    corr_test_padded,
-    ax=ax2,
-    mask=mask_test_padded,
-    xticklabels=[*test_num_cols[:-1], ""],
-    yticklabels=[*test_num_cols[1:], ""],
-    cbar=True,
-    cbar_ax=cax,
-    cbar_kws={"label": "Pearson r"},
-    **heatmap_kws,
-)
-ax2.set_title(f"Test Set  (n = {len(test_df):,})", loc="left", color=COLORS["slate"])
-ax2.tick_params(axis="y", rotation=0)
-ax2.text(
-    1.5,
-    3.5,
-    "Survived unlabeled in Test",
-    ha="center",
-    va="center",
-    fontsize=8.4,
-    style="italic",
-    color=COLORS["muted"],
-)
-
-cax.set_yticks([-0.5, -0.25, 0.0, 0.25, 0.5])
-cax.yaxis.label.set_color(COLORS["slate"])
-cax.tick_params(colors=COLORS["slate"], labelsize=8.5, length=0)
-for spine in cax.spines.values():
-    spine.set_visible(False)
-
-add_figure_header(
-    fig,
-    "Linear Correlations Across Raw Numerical Features",
-    "Pairwise Pearson r (lower triangle) · Matched cell scales across Train and Test splits",
-)
+plot_numerical_correlations(train_df, test_df)
 
 # %%
-# Age distribution by survival + explicit age-band table
+# Age density by survival + clean age-band survival breakdown
 plot_survival_distributions(train_df, "Age")
 
 age_bands = (
     train_df.filter(pl.col("Age").is_not_null())
     .with_columns(
         pl.when(pl.col("Age") <= 12)
-        .then(pl.lit("01: Child (<=12)"))
+        .then(pl.lit(1))
         .when(pl.col("Age") <= 18)
-        .then(pl.lit("02: Teen (13-18)"))
+        .then(pl.lit(2))
         .when(pl.col("Age") <= 26)
-        .then(pl.lit("03: Young adult (19-26)"))
+        .then(pl.lit(3))
         .when(pl.col("Age") <= 40)
-        .then(pl.lit("04: Adult (27-40)"))
-        .otherwise(pl.lit("05: Older (41+)"))
-        .alias("AgeBand")
+        .then(pl.lit(4))
+        .otherwise(pl.lit(5))
+        .alias("_order"),
+        pl.when(pl.col("Age") <= 12)
+        .then(pl.lit("Child (<=12)"))
+        .when(pl.col("Age") <= 18)
+        .then(pl.lit("Teen (13-18)"))
+        .when(pl.col("Age") <= 26)
+        .then(pl.lit("Young adult (19-26)"))
+        .when(pl.col("Age") <= 40)
+        .then(pl.lit("Adult (27-40)"))
+        .otherwise(pl.lit("Older (41+)"))
+        .alias("AgeBand"),
     )
-    .group_by("AgeBand")
+    .group_by("_order", "AgeBand")
     .agg(
         pl.len().alias("Count"),
         pl.col("Survived").mean().round(3).alias("Overall Survival"),
@@ -1132,375 +374,18 @@ age_bands = (
         .round(3)
         .alias("Female Survival"),
     )
-    .sort("AgeBand")
+    .sort("_order")
+    .drop("_order")
 )
 age_bands
 
 # %% [markdown]
 # Notice how critical the age cutpoint is:
 # * **Children (`Age <= 12`)** survived at **58.0%** overall—and **boys (`<= 12`) survived at 56.8% vs. 17.3% for adult males** (more than 3x higher).
-# * **Young adults (`19-26`)** had the **lowest survival band (33.3%)**. Grouping the bottom two age quintiles (`Age <= ~26`, as in earlier versions) blends high-survival children with low-survival young adults and washes out the signal (`40.8%` for `<= 26` vs. `40.5%` for `> 26`). We therefore engineer an explicit `IsChild (Age <= 12)` indicator while retaining continuous imputed `Age` and an `AgeMissing` flag.
+# * **Young adults (`19-26`)** had the **lowest survival band (33.3%)**. Coarse quantile binning (`Age <= 26`) blends high-survival children with low-survival young adults and washes out the signal (`40.8%` for `<= 26` vs. `40.5%` for `> 26`). We therefore engineer an explicit `IsChild (Age <= 12)` indicator while retaining continuous imputed `Age` and an `AgeMissing` flag.
 
 # %%
-# Group-fare structure: Fare is shared across everyone on the same Ticket
-manifest_tickets = (
-    pl.concat([train_df.select("Ticket"), test_df.select("Ticket")])
-    .group_by("Ticket")
-    .len()
-    .rename({"len": "TicketGroupSize"})
-)
-train_eda = train_df.join(manifest_tickets, on="Ticket", how="left").with_columns(
-    (pl.col("Fare") / pl.col("TicketGroupSize")).alias("FarePerPerson"),
-    (pl.col("Parch") + pl.col("SibSp") + 1).alias("Family_Size"),
-    pl.col("Cabin").is_not_null().alias("HasCabin"),
-    pl.col("Name")
-    .str.split(",")
-    .list.get(1)
-    .str.split(".")
-    .list.first()
-    .str.strip_chars()
-    .replace({"Mlle": "Miss", "Ms": "Miss", "Mme": "Mrs"})
-    .alias("RawTitle"),
-)
-frequent_titles_eda = (
-    train_eda["RawTitle"].value_counts().filter(pl.col("count") >= 10)["RawTitle"].to_list()
-)
-train_eda = train_eda.with_columns(
-    pl.when(pl.col("RawTitle").is_in(frequent_titles_eda))
-    .then(pl.col("RawTitle"))
-    .otherwise(pl.lit("Rare"))
-    .alias("Title")
-)
-
-print("Examples of shared tickets (each row lists the TOTAL group ticket price in Fare):")
-print(
-    pl.concat(
-        [
-            train_df.select(
-                "PassengerId", "Pclass", "Name", "Ticket", "Fare", "SibSp", "Parch"
-            ).with_columns(pl.lit("train").alias("Split")),
-            test_df.select(
-                "PassengerId", "Pclass", "Name", "Ticket", "Fare", "SibSp", "Parch"
-            ).with_columns(pl.lit("test").alias("Split")),
-        ]
-    )
-    .filter(pl.col("Ticket").is_in(["PC 17755", "19950"]))
-    .sort("Ticket", "PassengerId")
-)
-
-# Compare raw Fare vs log1p(FarePerPerson) skewness
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 4.2), constrained_layout=True)
-raw_fare = train_eda["Fare"]
-log_fpp = train_eda.select(pl.col("FarePerPerson").clip(lower_bound=0.0).log1p())["FarePerPerson"]
-
-fare_panels = [
-    (
-        ax1,
-        raw_fare,
-        "Raw group ticket fare (£)",
-        "Before · Raw group fare",
-        COLORS["train"],
-        True,
-    ),
-    (
-        ax2,
-        log_fpp,
-        "Log per-person fare, log(1 + Fare / group size)",
-        "After · Per-person log fare",
-        COLORS["survived"],
-        False,
-    ),
-]
-for ax, vals, xlabel, title, color, is_gbp in fare_panels:
-    sns.histplot(
-        vals,
-        bins=32,
-        kde=True,
-        stat="density",
-        ax=ax,
-        color=color,
-        alpha=0.22,
-        edgecolor=COLORS["canvas"],
-        linewidth=0.6,
-        line_kws={"linewidth": 2.1, "color": color},
-    )
-    med = float(np.median(vals.to_numpy()))
-    skew_raw = vals.skew(bias=False)
-    skew = float(skew_raw) if skew_raw is not None else 0.0
-    ax.axvline(med, color=color, linestyle=(0, (4, 3)), linewidth=1.2, alpha=0.9)
-    ymax = ax.get_ylim()[1]
-    ax.set_ylim(0, ymax * 1.12)
-    x_span = ax.get_xlim()[1] - ax.get_xlim()[0]
-    med_label = (
-        f"Median £{med:.2f}\nSkewness = {skew:.2f}"
-        if is_gbp
-        else f"Median {med:.2f}\nSkewness = {skew:.2f}"
-    )
-    ax.text(
-        med + 0.025 * x_span,
-        ax.get_ylim()[1] * 0.93,
-        med_label,
-        ha="left",
-        va="top",
-        fontsize=8.5,
-        fontweight="medium",
-        color=color,
-    )
-    if is_gbp:
-        ax.xaxis.set_major_formatter(FuncFormatter(lambda x, _pos: f"£{x:,.0f}"))
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel("Density" if is_gbp else "")
-    ax.set_title(title, loc="left", color=COLORS["slate"])
-    style_ax(ax, grid_axis="y", hide_left=True)
-
-add_figure_header(
-    fig,
-    "Dividing by Ticket Group Size & Log-Scaling Removes Fare Skew",
-    "Skewness drops from 4.79 to 0.07 while keeping high-fare shared-ticket passengers intact",
-)
-
-# %%
-# Categorical & engineered-signal survival rates in a clean 2x3 overview grid
-fig, axes = plt.subplots(2, 3, figsize=(12.4, 8.0), sharey=True, constrained_layout=True)
-
-baseline = plot_survival_rate_ax(
-    axes[0, 0], train_eda, "Sex", order=["male", "female"], labels=SEX_LABELS, title="Sex"
-)
-plot_survival_rate_ax(
-    axes[0, 1],
-    train_eda,
-    "Pclass",
-    order=[1, 2, 3],
-    labels=PCLASS_LABELS,
-    title="Passenger Class",
-    show_ylabel=False,
-)
-plot_survival_rate_ax(
-    axes[0, 2],
-    train_eda,
-    "Embarked",
-    order=["S", "C", "Q"],
-    labels=EMBARKED_LABELS,
-    title="Port of Embarkation",
-    show_ylabel=False,
-)
-plot_survival_rate_ax(
-    axes[1, 0],
-    train_eda,
-    "HasCabin",
-    order=[False, True],
-    labels={False: "No Cabin", True: "Has Cabin"},
-    title="Cabin Recorded",
-)
-plot_survival_rate_ax(
-    axes[1, 1],
-    train_eda,
-    "Title",
-    order=["Mr", "Rare", "Master", "Miss", "Mrs"],
-    title="Passenger Title",
-    show_ylabel=False,
-)
-plot_survival_rate_ax(
-    axes[1, 2],
-    train_eda.with_columns(
-        pl.when(pl.col("Family_Size") == 1)
-        .then(pl.lit("Solo (1)"))
-        .when(pl.col("Family_Size") <= 4)
-        .then(pl.lit("Small (2\u20134)"))
-        .otherwise(pl.lit("Large (5+)"))
-        .alias("FamilyGroup")
-    ),
-    "FamilyGroup",
-    order=["Solo (1)", "Small (2\u20134)", "Large (5+)"],
-    title="Family Size Bucket",
-    show_ylabel=False,
-)
-
-add_figure_header(
-    fig,
-    "Survival Splits Sharply Along Sex, Class, Title, Cabin & Family Size",
-    "Observed survival rates with capless 95% bootstrap CI whiskers across key domain features",
-    legend_handles=[
-        Patch(facecolor=COLORS["survived"], label="At or above avg"),
-        Patch(facecolor=COLORS["perished"], label="Below avg"),
-        Line2D(
-            [0],
-            [0],
-            color=COLORS["muted"],
-            linestyle=(0, (4, 3)),
-            linewidth=1.1,
-            label=f"Overall avg ({baseline:.1%})",
-        ),
-    ],
-)
-
-# %% [markdown]
-# Every panel points directly to a concrete feature choice:
-# * **`Sex` x `Pclass`** is the primary axis of separation.
-# * **`HasCabin`** captures a massive survival split (**66.7%** vs. **30.0%**) in a single binary bit, without needing 8 sparse `Deck_*` indicators.
-# * **`Title`** isolates boys (`Master`: **57.5%** vs. `Mr`: **15.7%**) and married vs. unmarried women even when `Age` is missing.
-# * **`FamilyGroup`** captures the non-monotonic inverted-U: small families (2-4) survived at **57.9%**, whereas solo travelers (**30.4%**) and large families of 5+ (**16.1%**) fared much worse.
-
-# %%
-# 3-way interaction: Sex x Pclass x Age Group (normalized survival share + subgroup volume)
-age_band_order = ["≤12", "13\u201326", "27\u201340", "41+", "Missing"]
-train_grid = train_df.with_columns(
-    pl.when(pl.col("Age").is_null())
-    .then(pl.lit("Missing"))
-    .when(pl.col("Age") <= 12)
-    .then(pl.lit("≤12"))
-    .when(pl.col("Age") <= 26)
-    .then(pl.lit("13\u201326"))
-    .when(pl.col("Age") <= 40)
-    .then(pl.lit("27\u201340"))
-    .otherwise(pl.lit("41+"))
-    .alias("AgeGroup")
-)
-grid_counts = {
-    (str(sex), int(pc), int(surv), str(band)): int(cnt)
-    for sex, pc, surv, band, cnt in train_grid.group_by("Sex", "Pclass", "Survived", "AgeGroup")
-    .len()
-    .select("Sex", "Pclass", "Survived", "AgeGroup", "len")
-    .iter_rows()
-}
-
-fig, axes = plt.subplots(
-    2, 3, figsize=(12.2, 6.9), sharex=True, sharey=True, constrained_layout=True
-)
-engine_grid = fig.get_layout_engine()
-if isinstance(engine_grid, ConstrainedLayoutEngine):
-    engine_grid.set(h_pad=0.14)
-x_idx = np.arange(len(age_band_order))
-for r_idx, (sex_val, sex_name) in enumerate([("male", "Male"), ("female", "Female")]):
-    for c_idx, (pc_val, pc_name) in enumerate(
-        [(1, "1st Class"), (2, "2nd Class"), (3, "3rd Class")]
-    ):
-        ax = axes[r_idx, c_idx]
-        perished = np.array(
-            [grid_counts.get((sex_val, pc_val, 0, b), 0) for b in age_band_order], dtype=int
-        )
-        survived = np.array(
-            [grid_counts.get((sex_val, pc_val, 1, b), 0) for b in age_band_order], dtype=int
-        )
-        totals = perished + survived
-        rates = np.where(totals > 0, survived / np.maximum(totals, 1), 0.0)
-        has_rows = totals > 0
-
-        # Full-height 100% tracks for non-empty subgroups
-        ax.bar(
-            x_idx[has_rows],
-            np.ones(int(has_rows.sum())),
-            width=0.60,
-            color=COLORS["track"],
-            linewidth=0,
-            zorder=1,
-        )
-        ax.bar(
-            x_idx[has_rows],
-            rates[has_rows],
-            width=0.60,
-            color=COLORS["survived"],
-            linewidth=0,
-            zorder=2,
-        )
-        ax.axhline(
-            train_surv_rate,
-            color=COLORS["muted"],
-            linestyle=(0, (4, 3)),
-            linewidth=0.9,
-            alpha=0.75,
-            zorder=3,
-        )
-
-        for xi, (tot, rate) in enumerate(zip(totals, rates, strict=True)):
-            ax.text(
-                xi,
-                1.035,
-                f"n={tot}" if tot > 0 else "n=0",
-                ha="center",
-                va="bottom",
-                fontsize=7.8,
-                color=COLORS["muted"] if tot > 0 else COLORS["spine"],
-            )
-            if tot > 0:
-                if rate >= 0.24:
-                    ax.text(
-                        xi,
-                        rate - 0.06,
-                        f"{rate:.0%}",
-                        ha="center",
-                        va="top",
-                        fontsize=7.8,
-                        fontweight="semibold",
-                        color=COLORS["canvas"],
-                        zorder=4,
-                    )
-                else:
-                    ax.text(
-                        xi,
-                        rate + 0.035,
-                        f"{rate:.0%}",
-                        ha="center",
-                        va="bottom",
-                        fontsize=7.8,
-                        fontweight="medium",
-                        color=COLORS["slate"],
-                        zorder=4,
-                    )
-
-        ax.set_xticks(x_idx)
-        ax.set_xticklabels(age_band_order)
-        ax.set_ylim(0, 1.16)
-        ax.set_yticks([0.0, 0.25, 0.50, 0.75, 1.0])
-        ax.yaxis.set_major_formatter(PercentFormatter(xmax=1))
-        ax.set_title(
-            f"{sex_name} · {pc_name}  (n = {int(totals.sum()):,})",
-            loc="left",
-            fontsize=9.8,
-            color=COLORS["slate"],
-        )
-        if r_idx == 1:
-            ax.set_xlabel("Age group")
-        if c_idx == 0:
-            ax.set_ylabel("Survival rate")
-        style_ax(ax, grid_axis="y", hide_left=True)
-
-add_figure_header(
-    fig,
-    "Survival Rates Across Sex, Passenger Class, and Age Group",
-    (
-        "Normalized survival share per subgroup (subgroup headcount n above each track) · "
-        "Every panel on a 0\u2013100% scale"
-    ),
-    legend_handles=[
-        Patch(facecolor=COLORS["survived"], label=SURVIVAL_LABELS[1]),
-        Patch(facecolor=COLORS["track"], label=SURVIVAL_LABELS[0]),
-        Line2D(
-            [0],
-            [0],
-            color=COLORS["muted"],
-            linestyle=(0, (4, 3)),
-            linewidth=1.0,
-            label=f"Overall avg ({train_surv_rate:.1%})",
-        ),
-    ],
-)
-
-# %% [markdown]
-# ## Step 4: Building a leakage-free preprocessing & feature pipeline <a id="step4"></a>
-#
-# ### 4.1. Why we keep all 891 passengers (no Isolation Forest pruning)
-# Earlier versions dropped 1% of training rows (8 passengers) using `IsolationForest` on raw `Age`, `Fare`, `Parch`, `SibSp` before CV. Inspecting those 8 rows reveals why that is counterproductive:
-# * Three are the `Fare = 512.33` 1st-class survivors on ticket `PC 17755` (Cardeza/Ward/Lesurer); Mrs. Cardeza (`PassengerId = 1235`) is in `test.csv` on the **exact same ticket**.
-# * Four are the Fortune family on ticket `19950` (`Fare = 263.0`); two more Fortune relatives (`945`, `961`) are in `test.csv` on `19950`.
-# * The remaining passenger is a member of a large 3rd-class family (`Goodwin`), mirroring the `Sage` family in `test.csv`.
-#
-# Dropping valid tail passengers removes test-like regimes from training and artificially inflates CV scores by removing hard/extreme rows from validation folds. Using `FarePerPerson = Fare / TicketGroupSize` resolves the group-fare distortion naturally while keeping all 891 training passengers.
-#
-# ### 4.2. Unsupervised passenger-manifest context (`TicketGroupSize`)
-# Like `SibSp` and `Parch` (which already count relatives who happen to fall in `test.csv`), `TicketGroupSize` counts how many passengers on the ship manifest share a `Ticket` string. This uses **zero survival labels**, though we note explicitly that counting tickets across `train + test` is a transductive manifest attribute (available because the full passenger manifest is known prior to departure).
-
-# %%
+# Reusable deterministic row-level extractors shared between EDA and TitanicPreprocessor
 def add_manifest_ticket_size(
     train: pl.DataFrame,
     test: pl.DataFrame,
@@ -1518,8 +403,101 @@ def add_manifest_ticket_size(
     )
 
 
-train_full, test_full = add_manifest_ticket_size(train_df, test_df)
+def extract_passenger_attributes(df: pl.DataFrame) -> pl.DataFrame:
+    """Derive deterministic row-level attributes using zero cross-row statistics."""
+    return df.with_columns(
+        pl.col("Sex")
+        .replace_strict({"male": 0, "female": 1}, return_dtype=pl.Int64)
+        .alias("Sex_num"),
+        pl.col("Name")
+        .str.split(",")
+        .list.get(1)
+        .str.split(".")
+        .list.first()
+        .str.strip_chars()
+        .replace({"Mlle": "Miss", "Ms": "Miss", "Mme": "Mrs"})
+        .alias("RawTitle"),
+        pl.col("Name").str.split(",").list.first().str.strip_chars().alias("Surname"),
+        (pl.col("Parch") + pl.col("SibSp") + 1).alias("Family_Size"),
+        pl.col("Cabin").is_not_null().cast(pl.Int64).alias("HasCabin"),
+        pl.col("Age").is_null().cast(pl.Int64).alias("AgeMissing"),
+        pl.col("Cabin").fill_null("X").str.slice(0, 1).alias("Deck"),
+        pl.when(pl.col("Ticket").str.contains(r"^\d+$"))
+        .then(pl.lit("X"))
+        .otherwise(
+            pl.col("Ticket")
+            .str.replace_all(r"[./]", "")
+            .str.strip_chars()
+            .str.split(" ")
+            .list.first()
+            .str.to_uppercase()
+        )
+        .alias("TicketPrefix"),
+    )
 
+
+train_full, test_full = add_manifest_ticket_size(train_df, test_df)
+train_eda = extract_passenger_attributes(train_full).with_columns(
+    (pl.col("Fare") / pl.col("TicketGroupSize")).alias("FarePerPerson"),
+)
+frequent_titles_eda = (
+    train_eda["RawTitle"].value_counts().filter(pl.col("count") >= 10)["RawTitle"].to_list()
+)
+train_eda = train_eda.with_columns(
+    pl.when(pl.col("RawTitle").is_in(frequent_titles_eda))
+    .then(pl.col("RawTitle"))
+    .otherwise(pl.lit("Rare"))
+    .alias("Title")
+)
+
+# Shared tickets show that Fare records the TOTAL group booking price across Train + Test
+pl.concat(
+    [
+        train_df.select(
+            "PassengerId", "Pclass", "Name", "Ticket", "Fare", "SibSp", "Parch"
+        ).with_columns(pl.lit("train").alias("Split")),
+        test_df.select(
+            "PassengerId", "Pclass", "Name", "Ticket", "Fare", "SibSp", "Parch"
+        ).with_columns(pl.lit("test").alias("Split")),
+    ]
+).filter(pl.col("Ticket").is_in(["PC 17755", "19950"])).sort("Ticket", "PassengerId")
+
+# %%
+plot_fare_transformation(train_eda)
+
+# %%
+plot_survival_overview_grid(train_eda)
+
+# %% [markdown]
+# Every panel points directly to a concrete feature choice:
+# * **`Sex` x `Pclass`** is the primary axis of separation.
+# * **`HasCabin`** captures a massive survival split (**66.7%** vs. **30.0%**) in a single binary bit, without needing 8 sparse `Deck_*` indicators.
+# * **`Title`** isolates boys (`Master`: **57.5%** vs. `Mr`: **15.7%**) and married vs. unmarried women even when `Age` is missing.
+# * **`FamilyGroup`** captures the non-monotonic inverted-U: small families (2-4) survived at **57.9%**, whereas solo travelers (**30.4%**) and large families of 5+ (**16.1%**) fared much worse.
+
+# %%
+plot_sex_pclass_age_interaction(train_df)
+
+# %% [markdown]
+# **3-way interaction takeaway:** Pooling `13-18` and `19-26` into `13-26` keeps per-panel headcounts legible and exposes the exact decision boundary:
+# * **Near-deterministic regimes:** 1st- and 2nd-class women survived at **85-100%** across adult and missing-age bands (96.8% and 92.1% overall; the sole 1st-class girl <=12 is `n=1`), and 1st/2nd-class boys (`<=12`) survived at **100%**, whereas 2nd- and 3rd-class adult men with known ages survived at **<=17%**.
+# * **High-uncertainty regimes:** **3rd-class women** (~50% survival) and **1st-class adult men** (~35% survival) account for most irreducible ambiguity—directly motivating the explicit `Pclass_Sex` interaction feature in Step 4 and the group-level survival deep-dive in Step 6.
+
+# %% [markdown]
+# ## Step 4: Building a leakage-free preprocessing & feature pipeline <a id="step4"></a>
+#
+# ### 4.1. Why we keep all 891 passengers (no outlier pruning)
+# Pruning top-1% numerical outliers with `IsolationForest` on raw `Age`, `Fare`, `Parch`, and `SibSp` before CV is counterproductive on Titanic. Inspecting those extreme rows explains why:
+# * Three are the `Fare = 512.33` 1st-class survivors on ticket `PC 17755` (Cardeza/Ward/Lesurer); Mrs. Cardeza (`PassengerId = 1235`) is in `test.csv` on the **exact same ticket**.
+# * Four are the Fortune family on ticket `19950` (`Fare = 263.0`); two more Fortune relatives (`945`, `961`) are in `test.csv` on `19950`.
+# * The remaining passenger belongs to a large 3rd-class family (`Goodwin`), mirroring the `Sage` family in `test.csv`.
+#
+# Dropping valid tail passengers removes test-like regimes from training and artificially inflates CV scores by removing hard/extreme rows from validation folds. Using `FarePerPerson = Fare / TicketGroupSize` resolves the group-fare distortion naturally while keeping all 891 training passengers.
+#
+# ### 4.2. Unsupervised passenger-manifest context (`TicketGroupSize`)
+# Like `SibSp` and `Parch` (which already count relatives who happen to fall in `test.csv`), `TicketGroupSize` counts how many passengers on the ship manifest share a `Ticket` string. This uses **zero survival labels**, though we note explicitly that counting tickets across `train + test` is a transductive manifest attribute (available because the full passenger manifest is known prior to departure).
+
+# %%
 shared_tickets = set(train_df["Ticket"].to_list()) & set(test_df["Ticket"].to_list())
 test_shared_rows = int(test_df["Ticket"].is_in(list(shared_tickets)).sum())
 print(
@@ -1532,12 +510,43 @@ print(
 # Every learned parameter is fitted strictly inside `fit()` on each CV training fold:
 # 1. **Conditional `Fare` imputation:** `(Pclass, Embarked)` training median (falling back to `Pclass` median, then global median), so `PassengerId = 1044` (solo 3rd-class from `S`) receives `8.05` instead of the global `14.45`.
 # 2. **Per-person log fare:** `LogFarePerPerson = log1p(Fare / TicketGroupSize)` retained continuously (no redundant log-then-quantile-binning).
-# 3. **Readable `Title` categories:** rare titles (`count < 10` in the training fold) map to `"Rare"`; `OneHotEncoder(handle_unknown="ignore")` preserves readable column names (`Title_Master`, `Title_Miss`, ...) and eliminates the train/test `drop_first` reference mismatch bug while maintaining symmetric L2 regularization across categories.
+# 3. **Readable `Title` categories:** rare titles (`count < 10` in the training fold) map to `"Rare"`; `OneHotEncoder(handle_unknown="ignore")` preserves readable column names (`Title_Master`, `Title_Miss`, ...) and avoids any train/test `drop_first` mismatch while maintaining symmetric L2 regularization across categories.
 # 4. **Fold-local MICE `Age` imputation + `AgeMissing` + `IsChild (Age <= 12)`:** `IterativeImputer` fits inside each fold on `Age`, `Pclass`, `Sex`, `LogFarePerPerson`, `Family_Size`, and `Title`, clipped to `[0.42, 80.0]`.
 # 5. **Targeted numeric scaling:** `scale_numeric=True` standardizes **only continuous/ordinal columns** for linear, SVM, and KNN pipelines—preventing rare one-hot indicators from exploding Euclidean distances in KNN—while tree models run unscaled (`scale_numeric=False`).
 # 6. **Optional fold-isolated Woman-Child-Group survival (`use_oof_group_survival`):** disabled throughout Step 5 (strictly inductive) and evaluated explicitly in Step 6 with leave-one-out calculation on training rows and fold-train-only lookup on validation/test rows.
 
 # %%
+# Declarative feature-set definitions used across Step 5 ablation and final modeling:
+# name -> (numeric_cols, binary_cols, categorical_cols)
+FEATURE_SETS: dict[str, tuple[list[str], list[str], list[str]]] = {
+    "raw_clean": (
+        ["Pclass", "Age_imp", "LogFare", "SibSp", "Parch"],
+        ["Sex_num"],
+        ["Embarked_clean"],
+    ),
+    "plus_title_family": (
+        ["Pclass", "Age_imp", "LogFare", "Family_Size"],
+        ["Sex_num", "IsAlone"],
+        ["Embarked_clean", "Title", "FamilyGroup"],
+    ),
+    "plus_fare_ticket": (
+        ["Pclass", "Age_imp", "LogFarePerPerson", "Family_Size", "TicketGroupSize"],
+        ["Sex_num", "IsAlone"],
+        ["Embarked_clean", "Title", "FamilyGroup"],
+    ),
+    "engineered": (
+        ["Pclass", "Age_imp", "LogFarePerPerson", "Family_Size", "TicketGroupSize"],
+        ["Sex_num", "HasCabin", "AgeMissing", "IsChild", "IsAlone"],
+        ["Embarked_clean", "Title", "FamilyGroup", "Pclass_Sex"],
+    ),
+    "high_card_sparse": (
+        ["Pclass", "Age_imp", "LogFarePerPerson", "Family_Size", "TicketGroupSize"],
+        ["Sex_num", "HasCabin", "AgeMissing", "IsChild", "IsAlone"],
+        ["Embarked_clean", "Title", "FamilyGroup", "Deck", "TicketPrefix"],
+    ),
+}
+
+
 class TitanicPreprocessor(BaseEstimator, TransformerMixin):
     """Leakage-free Polars -> NumPy feature transformer fitted strictly per CV fold."""
 
@@ -1555,38 +564,6 @@ class TitanicPreprocessor(BaseEstimator, TransformerMixin):
         self.child_age_threshold = child_age_threshold
         self.min_title_count = min_title_count
         self.use_oof_group_survival = use_oof_group_survival
-
-    @staticmethod
-    def _base_extract(df: pl.DataFrame) -> pl.DataFrame:
-        return df.with_columns(
-            pl.col("Sex")
-            .replace_strict({"male": 0, "female": 1}, return_dtype=pl.Int64)
-            .alias("Sex_num"),
-            pl.col("Name")
-            .str.split(",")
-            .list.get(1)
-            .str.split(".")
-            .list.first()
-            .str.strip_chars()
-            .replace({"Mlle": "Miss", "Ms": "Miss", "Mme": "Mrs"})
-            .alias("RawTitle"),
-            pl.col("Name").str.split(",").list.first().str.strip_chars().alias("Surname"),
-            (pl.col("Parch") + pl.col("SibSp") + 1).alias("Family_Size"),
-            pl.col("Cabin").is_not_null().cast(pl.Int64).alias("HasCabin"),
-            pl.col("Age").is_null().cast(pl.Int64).alias("AgeMissing"),
-            pl.col("Cabin").fill_null("X").str.slice(0, 1).alias("Deck"),
-            pl.when(pl.col("Ticket").str.contains(r"^\d+$"))
-            .then(pl.lit("X"))
-            .otherwise(
-                pl.col("Ticket")
-                .str.replace_all(r"[./]", "")
-                .str.strip_chars()
-                .str.split(" ")
-                .list.first()
-                .str.to_uppercase()
-            )
-            .alias("TicketPrefix"),
-        )
 
     def _impute_fare_and_embarked(self, df: pl.DataFrame) -> pl.DataFrame:
         emb = df["Embarked"].fill_null(self.embarked_mode_)
@@ -1654,6 +631,9 @@ class TitanicPreprocessor(BaseEstimator, TransformerMixin):
         return out
 
     def _select_blocks(self, df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+        if self.feature_set not in FEATURE_SETS:
+            raise ValueError(f"Unknown feature_set: {self.feature_set}")
+
         df = df.with_columns(
             pl.col("Fare_clean").clip(lower_bound=0.0).log1p().alias("LogFare"),
             pl.col("FarePerPerson").clip(lower_bound=0.0).log1p().alias("LogFarePerPerson"),
@@ -1674,36 +654,14 @@ class TitanicPreprocessor(BaseEstimator, TransformerMixin):
         if self.use_oof_group_survival:
             df = df.with_columns(pl.Series("WCG_Survival", self._compute_wcg_survival(df)))
 
-        if self.feature_set == "raw_clean":
-            num_cols = ["Pclass", "Age_imp", "LogFare", "SibSp", "Parch"]
-            bin_cols = ["Sex_num"]
-            cat_cols = ["Embarked_clean"]
-        elif self.feature_set == "plus_title_family":
-            num_cols = ["Pclass", "Age_imp", "LogFare", "Family_Size"]
-            bin_cols = ["Sex_num", "IsAlone"]
-            cat_cols = ["Embarked_clean", "Title", "FamilyGroup"]
-        elif self.feature_set == "plus_fare_ticket":
-            num_cols = ["Pclass", "Age_imp", "LogFarePerPerson", "Family_Size", "TicketGroupSize"]
-            bin_cols = ["Sex_num", "IsAlone"]
-            cat_cols = ["Embarked_clean", "Title", "FamilyGroup"]
-        elif self.feature_set == "engineered":
-            num_cols = ["Pclass", "Age_imp", "LogFarePerPerson", "Family_Size", "TicketGroupSize"]
-            bin_cols = ["Sex_num", "HasCabin", "AgeMissing", "IsChild", "IsAlone"]
-            cat_cols = ["Embarked_clean", "Title", "FamilyGroup", "Pclass_Sex"]
-        elif self.feature_set == "high_card_sparse":
-            num_cols = ["Pclass", "Age_imp", "LogFarePerPerson", "Family_Size", "TicketGroupSize"]
-            bin_cols = ["Sex_num", "HasCabin", "AgeMissing", "IsChild", "IsAlone"]
-            cat_cols = ["Embarked_clean", "Title", "FamilyGroup", "Deck", "TicketPrefix"]
-        else:
-            raise ValueError(f"Unknown feature_set: {self.feature_set}")
-
+        num_cols, bin_cols, cat_cols = FEATURE_SETS[self.feature_set]
         if self.use_oof_group_survival:
             num_cols = [*num_cols, "WCG_Survival"]
 
         return df.select(num_cols), df.select(bin_cols), df.select(cat_cols)
 
     def fit(self, X: pl.DataFrame, y: np.ndarray | pl.Series | None = None) -> TitanicPreprocessor:
-        df = self._base_extract(X)
+        df = extract_passenger_attributes(X)
         self.embarked_mode_: str = str(df["Embarked"].drop_nulls().mode().item(0))
         self.fare_median_global_: float = float(df.select(pl.col("Fare").median()).item())
         self.fare_medians_p_: dict[int, float] = {
@@ -1763,18 +721,20 @@ class TitanicPreprocessor(BaseEstimator, TransformerMixin):
 
         self.cat_ohe_ = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
         self.cat_ohe_.fit(cat_df.to_numpy())
-        cat_names = [str(name) for name in self.cat_ohe_.get_feature_names_out(self.cat_cols_)]
+        self.cat_names_: list[str] = [
+            str(name) for name in self.cat_ohe_.get_feature_names_out(self.cat_cols_)
+        ]
 
         self.scaler_: StandardScaler | None = (
             StandardScaler().fit(num_df.to_numpy().astype(float)) if self.scale_numeric else None
         )
         self.feature_names_out_ = np.array(
-            [*self.num_cols_, *self.bin_cols_, *cat_names], dtype=object
+            [*self.num_cols_, *self.bin_cols_, *self.cat_names_], dtype=object
         )
         return self
 
     def transform(self, X: pl.DataFrame) -> np.ndarray:
-        df = self._base_extract(X)
+        df = extract_passenger_attributes(X)
         df = self._impute_fare_and_embarked(df)
         df = df.with_columns(
             (pl.col("Fare_clean") / pl.col("TicketGroupSize")).alias("FarePerPerson")
@@ -1794,7 +754,8 @@ class TitanicPreprocessor(BaseEstimator, TransformerMixin):
         return self.feature_names_out_
 
 
-# Sanity check: inspect engineered feature names and conditional imputations
+# %%
+# Sanity check: verify output shapes, conditional Fare imputation, and grouped feature inventory
 X_raw = train_full.drop("Survived")
 y_raw = train_full["Survived"].to_numpy()
 X_test_raw = test_full
@@ -1803,118 +764,177 @@ ticket_groups = train_full["Ticket"].to_numpy()
 sample_prep = TitanicPreprocessor(feature_set="engineered", scale_numeric=False).fit(X_raw, y_raw)
 X_transformed = sample_prep.transform(X_raw)
 X_test_transformed = sample_prep.transform(X_test_raw)
-feature_names = [str(f) for f in sample_prep.get_feature_names_out()]
 
 p3_s_fare = sample_prep.fare_medians_pe_[(3, "S")]
-print(f"Engineered matrix shapes: train={X_transformed.shape}, test={X_test_transformed.shape}")
-print(f"Conditional Fare median for (Pclass=3, Embarked=S): {p3_s_fare:.2f}")
-print(f"Features ({len(feature_names)}): {feature_names}")
+print(
+    f"Engineered matrix shapes: train={X_transformed.shape}, test={X_test_transformed.shape} | "
+    f"Conditional Fare median (Pclass=3, Embarked=S): £{p3_s_fare:.2f}"
+)
+print(f"  Numeric ({len(sample_prep.num_cols_)}):  {', '.join(sample_prep.num_cols_)}")
+print(f"  Binary  ({len(sample_prep.bin_cols_)}):  {', '.join(sample_prep.bin_cols_)}")
+print(f"  One-Hot ({len(sample_prep.cat_names_)}): {', '.join(sample_prep.cat_names_)}")
 
 # %% [markdown]
 # ## Step 5: Modeling, ablation, nested CV & diagnostics (Strictly Inductive) <a id="step5"></a>
 #
-# ### 5.1. Baseline models across 4 diverse families
-# To avoid an ensemble of near-identical trees, we evaluate **7 models across 4 distinct families**:
-# * **Linear:** `LogisticRegression` (L2 regularized, numeric scaling)
-# * **Kernel:** `CalibratedClassifierCV(SVC(kernel="rbf"), cv=5, ensemble=False)` (numeric scaling; uses modern scikit-learn calibration rather than deprecated `SVC(probability=True)`)
-# * **Distance:** `KNeighborsClassifier` (scaling only continuous features so binary indicators don't explode distances)
-# * **Tree ensembles (unscaled):** `RandomForestClassifier`, `XGBClassifier`, `LGBMClassifier`, `CatBoostClassifier`
+# ### 5.1. Unified model registry & baseline CV across 4 diverse families
+# To avoid an ensemble of near-identical trees, we evaluate **7 models across 4 distinct families** from a single registry (`MODEL_SPECS`) that defines each model's baseline configuration, scaling policy, and small-data tuning grid:
+# * **Linear:** `Logistic Regression` (L2 regularized, numeric scaling)
+# * **Kernel:** `Calibrated SVC` (`CalibratedClassifierCV(SVC(kernel="rbf"), cv=5, ensemble=False)` with numeric scaling)
+# * **Distance:** `K-Nearest Neighbors` (scaling only continuous features so binary indicators don't explode distances)
+# * **Tree ensembles (unscaled):** `Random Forest`, `XGBoost`, `LightGBM`, `CatBoost`
 #
 # Every model is evaluated under two CV schemes:
 # 1. **`RepeatedStratifiedKFold(5x10 = 50 folds)`:** every passenger is validated equally 10 times; mirrors the ~36% ticket overlap of `test.csv`.
 # 2. **`StratifiedGroupKFold(5 folds, groups=Ticket)`:** zero ticket overlap between train and validation folds; measures strict generalization to unseen families.
 
 # %%
-def build_baseline_pipelines(
+@dataclass(frozen=True)
+class ModelSpec:
+    """Single source of truth for a model's name, family, scaling policy, and tuning grid."""
+
+    name: str
+    slug: str
+    family: str
+    scale_numeric: bool
+    make_estimator: Callable[[], Any]
+    param_grid: dict[str, list[Any]]
+
+
+MODEL_SPECS: tuple[ModelSpec, ...] = (
+    ModelSpec(
+        name="Logistic Regression",
+        slug="lr",
+        family="Linear",
+        scale_numeric=True,
+        make_estimator=lambda: LogisticRegression(max_iter=1000, C=1.0),
+        param_grid={"clf__C": [0.1, 0.5, 1.0, 3.0]},
+    ),
+    ModelSpec(
+        name="Calibrated SVC",
+        slug="svc",
+        family="Kernel",
+        scale_numeric=True,
+        make_estimator=lambda: CalibratedClassifierCV(
+            SVC(C=1.0, kernel="rbf"), cv=5, ensemble=False
+        ),
+        param_grid={"clf__estimator__C": [0.5, 1.0, 3.0], "clf__estimator__gamma": ["scale", 0.05]},
+    ),
+    ModelSpec(
+        name="K-Nearest Neighbors",
+        slug="knn",
+        family="Distance",
+        scale_numeric=True,
+        make_estimator=lambda: KNeighborsClassifier(n_neighbors=9),
+        param_grid={"clf__n_neighbors": [7, 11, 15], "clf__weights": ["uniform", "distance"]},
+    ),
+    ModelSpec(
+        name="Random Forest",
+        slug="rf",
+        family="Tree",
+        scale_numeric=False,
+        make_estimator=lambda: RandomForestClassifier(
+            n_estimators=200, max_depth=8, min_samples_leaf=2, random_state=0, n_jobs=1
+        ),
+        param_grid={"clf__max_depth": [6, 8, None], "clf__min_samples_leaf": [1, 2, 4]},
+    ),
+    ModelSpec(
+        name="XGBoost",
+        slug="xgb",
+        family="Tree",
+        scale_numeric=False,
+        make_estimator=lambda: XGBClassifier(
+            n_estimators=150,
+            max_depth=4,
+            learning_rate=0.05,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            random_state=0,
+            eval_metric="logloss",
+            n_jobs=1,
+        ),
+        param_grid={
+            "clf__max_depth": [3, 5],
+            "clf__learning_rate": [0.03, 0.05],
+            "clf__min_child_weight": [2, 5],
+        },
+    ),
+    ModelSpec(
+        name="LightGBM",
+        slug="lgb",
+        family="Tree",
+        scale_numeric=False,
+        make_estimator=lambda: lgb.LGBMClassifier(
+            n_estimators=150,
+            num_leaves=15,
+            learning_rate=0.05,
+            min_child_samples=15,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            verbosity=-1,
+            random_state=0,
+            n_jobs=1,
+        ),
+        param_grid={
+            "clf__num_leaves": [7, 15],
+            "clf__learning_rate": [0.03, 0.05],
+            "clf__min_child_samples": [15, 25],
+        },
+    ),
+    ModelSpec(
+        name="CatBoost",
+        slug="cat",
+        family="Tree",
+        scale_numeric=False,
+        make_estimator=lambda: CatBoostClassifier(
+            iterations=200,
+            depth=5,
+            learning_rate=0.05,
+            logging_level="Silent",
+            random_seed=0,
+            allow_writing_files=False,
+            thread_count=1,
+        ),
+        param_grid={
+            "clf__depth": [4, 6],
+            "clf__learning_rate": [0.03, 0.05],
+            "clf__l2_leaf_reg": [3, 7],
+        },
+    ),
+)
+
+MODEL_FAMILIES: dict[str, str] = {spec.name: spec.family for spec in MODEL_SPECS}
+
+
+def build_pipeline(
+    spec: ModelSpec,
     *,
     feature_set: str = "engineered",
     use_wcg: bool = False,
-) -> list[tuple[str, Pipeline]]:
-    """Build 7 leakage-free pipelines spanning linear, kernel, distance, and tree families."""
-    specs: list[tuple[str, Any, bool]] = [
-        ("LogisticRegression", LogisticRegression(max_iter=1000, C=1.0), True),
-        (
-            "CalibratedSVC",
-            CalibratedClassifierCV(SVC(C=1.0, kernel="rbf"), cv=5, ensemble=False),
-            True,
-        ),
-        ("KNeighbors", KNeighborsClassifier(n_neighbors=9), True),
-        (
-            "RandomForest",
-            RandomForestClassifier(
-                n_estimators=200, max_depth=8, min_samples_leaf=2, random_state=0, n_jobs=1
+) -> Pipeline:
+    """Wrap a ModelSpec estimator with a fold-isolated TitanicPreprocessor."""
+    return Pipeline(
+        [
+            (
+                "prep",
+                TitanicPreprocessor(
+                    feature_set=feature_set,
+                    scale_numeric=spec.scale_numeric,
+                    use_oof_group_survival=use_wcg,
+                ),
             ),
-            False,
-        ),
-        (
-            "XGBoost",
-            XGBClassifier(
-                n_estimators=150,
-                max_depth=4,
-                learning_rate=0.05,
-                subsample=0.8,
-                colsample_bytree=0.8,
-                random_state=0,
-                eval_metric="logloss",
-                n_jobs=1,
-            ),
-            False,
-        ),
-        (
-            "LightGBM",
-            lgb.LGBMClassifier(
-                n_estimators=150,
-                num_leaves=15,
-                learning_rate=0.05,
-                min_child_samples=15,
-                subsample=0.8,
-                colsample_bytree=0.8,
-                verbosity=-1,
-                random_state=0,
-                n_jobs=1,
-            ),
-            False,
-        ),
-        (
-            "CatBoost",
-            CatBoostClassifier(
-                iterations=200,
-                depth=5,
-                learning_rate=0.05,
-                logging_level="Silent",
-                random_seed=0,
-                allow_writing_files=False,
-                thread_count=1,
-            ),
-            False,
-        ),
-    ]
-    return [
-        (
-            name,
-            Pipeline(
-                [
-                    (
-                        "prep",
-                        TitanicPreprocessor(
-                            feature_set=feature_set,
-                            scale_numeric=scale_num,
-                            use_oof_group_survival=use_wcg,
-                        ),
-                    ),
-                    ("clf", est),
-                ]
-            ),
-        )
-        for name, est, scale_num in specs
-    ]
+            ("clf", spec.make_estimator()),
+        ]
+    )
 
 
+# %%
 rskf = RepeatedStratifiedKFold(n_splits=5, n_repeats=10, random_state=0)
 sgkf = StratifiedGroupKFold(n_splits=5)
 
 baseline_rows = []
-for name, pipe in build_baseline_pipelines(feature_set="engineered", use_wcg=False):
+for spec in MODEL_SPECS:
+    pipe = build_pipeline(spec, feature_set="engineered", use_wcg=False)
     rskf_res = cross_validate(
         pipe,
         X_raw,
@@ -1935,14 +955,14 @@ for name, pipe in build_baseline_pipelines(feature_set="engineered", use_wcg=Fal
     )
     baseline_rows.append(
         {
-            "Model": name,
-            "Train Acc": float(rskf_res["train_accuracy"].mean()),
-            "RSKF Acc": float(rskf_res["test_accuracy"].mean()),
-            "RSKF SD": float(rskf_res["test_accuracy"].std()),
-            "RSKF AUC": float(rskf_res["test_roc_auc"].mean()),
-            "RSKF Brier": float(-rskf_res["test_neg_brier_score"].mean()),
-            "SGKF Acc": float(sgkf_res["test_accuracy"].mean()),
-            "Fit (s)": float(rskf_res["fit_time"].mean()),
+            "Model": spec.name,
+            "Train Acc": round(float(rskf_res["train_accuracy"].mean()), 4),
+            "RSKF Acc": round(float(rskf_res["test_accuracy"].mean()), 4),
+            "RSKF SD": round(float(rskf_res["test_accuracy"].std()), 4),
+            "RSKF AUC": round(float(rskf_res["test_roc_auc"].mean()), 4),
+            "RSKF Brier": round(float(-rskf_res["test_neg_brier_score"].mean()), 4),
+            "SGKF Acc": round(float(sgkf_res["test_accuracy"].mean()), 4),
+            "Fit (s)": round(float(rskf_res["fit_time"].mean()), 2),
         }
     )
 
@@ -1950,155 +970,13 @@ baseline_df = pl.DataFrame(baseline_rows).sort("RSKF Acc", descending=True)
 baseline_df
 
 # %%
-# Side-by-side comparison of RSKF (5x10) vs. SGKF (Ticket-grouped) as a dot-and-interval chart
-fig, ax = plt.subplots(figsize=(10.8, 5.1), constrained_layout=True)
-names = baseline_df["Model"].to_list()
-rskf_acc = baseline_df["RSKF Acc"].to_numpy()
-rskf_sd = baseline_df["RSKF SD"].to_numpy()
-sgkf_acc = baseline_df["SGKF Acc"].to_numpy()
-
-y_pos = np.arange(len(names), dtype=float)
-display_names = [f"{MODEL_LABELS.get(n, n)}  ({MODEL_FAMILIES.get(n, '')})" for n in names]
-
-x_data_min, x_data_max = 0.785, 0.868
-col_rskf_x = 0.880
-col_sgkf_x = 0.898
-
-# Subtle horizontal guide rails and translucent ±1 SD interval pills
-ax.hlines(y_pos, x_data_min, x_data_max, color=COLORS["grid"], linewidth=0.85, zorder=1)
-ax.hlines(
-    y_pos,
-    rskf_acc - rskf_sd,
-    rskf_acc + rskf_sd,
-    color=COLORS["train"],
-    linewidth=6.0,
-    alpha=0.18,
-    capstyle="round",
-    zorder=2,
-)
-ax.hlines(
-    y_pos,
-    np.minimum(rskf_acc, sgkf_acc),
-    np.maximum(rskf_acc, sgkf_acc),
-    color=COLORS["spine"],
-    linewidth=1.8,
-    zorder=3,
-)
-
-ax.scatter(
-    rskf_acc,
-    y_pos,
-    color=COLORS["train"],
-    s=82,
-    edgecolors=COLORS["canvas"],
-    linewidths=1.3,
-    zorder=5,
-)
-ax.scatter(
-    sgkf_acc,
-    y_pos,
-    marker="D",
-    color=COLORS["survived"],
-    s=56,
-    edgecolors=COLORS["canvas"],
-    linewidths=1.2,
-    zorder=5,
-)
-
-# Clean right-hand score table separated by a hairline
-ax.axvline(x_data_max + 0.002, color=COLORS["grid"], linewidth=0.9, zorder=1)
-ax.text(
-    col_rskf_x,
-    -0.68,
-    "RSKF",
-    ha="center",
-    va="bottom",
-    fontsize=8.2,
-    fontweight="semibold",
-    color=COLORS["train"],
-)
-ax.text(
-    col_sgkf_x,
-    -0.68,
-    "SGKF",
-    ha="center",
-    va="bottom",
-    fontsize=8.2,
-    fontweight="semibold",
-    color=COLORS["survived"],
-)
-
-for idx, (r_val, g_val) in enumerate(zip(rskf_acc, sgkf_acc, strict=True)):
-    ax.text(
-        col_rskf_x,
-        idx,
-        f"{r_val:.1%}",
-        ha="center",
-        va="center",
-        fontsize=8.7,
-        fontweight="semibold",
-        color=COLORS["ink"],
-    )
-    ax.text(
-        col_sgkf_x,
-        idx,
-        f"{g_val:.1%}",
-        ha="center",
-        va="center",
-        fontsize=8.6,
-        color=COLORS["slate"],
-    )
-
-ax.set_yticks(y_pos)
-ax.set_yticklabels(display_names, color=COLORS["ink"])
-ax.set_ylim(len(names) - 0.35, -1.05)
-ax.set_xlim(x_data_min, 0.908)
-ax.set_xticks([0.79, 0.81, 0.83, 0.85, 0.87])
-ax.xaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=0))
-ax.set_xlabel(
-    "Cross-validation accuracy",
-    x=(0.5 * (x_data_min + x_data_max) - x_data_min) / (0.908 - x_data_min),
-)
-style_ax(ax, grid_axis="x", hide_left=True, hide_bottom=True)
-
-add_figure_header(
-    fig,
-    "Linear & Kernel Models Match Gradient Boosted Trees",
-    (
-        "Inductive CV accuracy across 4 model families · "
-        "Shaded pills show ±1 SD across 5\u00d710 RSKF folds"
-    ),
-    legend_handles=[
-        Line2D(
-            [0],
-            [0],
-            marker="o",
-            linestyle="None",
-            markersize=7.2,
-            markerfacecolor=COLORS["train"],
-            markeredgecolor=COLORS["canvas"],
-            markeredgewidth=1.0,
-            label="RepeatedStratifiedKFold (5\u00d710, ±1 SD)",
-        ),
-        Line2D(
-            [0],
-            [0],
-            marker="D",
-            linestyle="None",
-            markersize=6.2,
-            markerfacecolor=COLORS["survived"],
-            markeredgecolor=COLORS["canvas"],
-            markeredgewidth=1.0,
-            label="StratifiedGroupKFold (Ticket-grouped)",
-        ),
-    ],
-)
+plot_baseline_cv_comparison(baseline_df, MODEL_FAMILIES)
 
 # %% [markdown]
-# Adding `LogisticRegression` and `CalibratedSVC` pays off immediately: regularized linear and kernel models now compete head-to-head with gradient boosted trees (~83% accuracy on both `RSKF` and `SGKF`), providing genuine architectural diversity for ensembling.
+# Adding `Logistic Regression` and `Calibrated SVC` pays off immediately: regularized linear and kernel models compete head-to-head with gradient boosted trees (~83% accuracy on both `RSKF` and `SGKF`), providing genuine architectural diversity for ensembling.
 #
 # ### 5.2. Systematic feature ablation study
-# Instead of bundling multiple feature removals into an unverified leap, let's quantify each feature block on the exact same 5x10 `RepeatedStratifiedKFold` across 5 representative models (`LogisticRegression`, `CalibratedSVC`, `KNeighbors`, `RandomForest`, `XGBoost`):
+# Instead of bundling multiple feature removals into an unverified leap, let's quantify each feature block on the exact same 5x10 `RepeatedStratifiedKFold` across 5 representative models (`Logistic Regression`, `Calibrated SVC`, `K-Nearest Neighbors`, `Random Forest`, `XGBoost`):
 # 1. `raw_clean`: cleaned raw columns only (`Pclass`, `Sex`, `Age`, `LogFare`, `SibSp`, `Parch`, `Embarked`)
 # 2. `plus_title_family`: adds `Title`, `Family_Size`, `IsAlone`, `FamilyGroup`
 # 3. `plus_fare_ticket`: replaces raw `LogFare` with `LogFarePerPerson` + `TicketGroupSize`
@@ -2113,15 +991,22 @@ ablation_sets = [
     ("4. Engineered (compact)", "engineered"),
     ("5. + Sparse Deck & TicketPrefix", "high_card_sparse"),
 ]
-ablation_models = ["LogisticRegression", "CalibratedSVC", "KNeighbors", "RandomForest", "XGBoost"]
+ablation_models = [
+    "Logistic Regression",
+    "Calibrated SVC",
+    "K-Nearest Neighbors",
+    "Random Forest",
+    "XGBoost",
+]
+specs_by_name = {spec.name: spec for spec in MODEL_SPECS}
 
 ablation_rows = []
 for label, fset in ablation_sets:
-    pipes = dict(build_baseline_pipelines(feature_set=fset, use_wcg=False))
     row: dict[str, Any] = {"Feature Set": label}
     accs = []
     for m_name in ablation_models:
-        res = cross_validate(pipes[m_name], X_raw, y_raw, cv=rskf, scoring="accuracy", n_jobs=-1)
+        pipe = build_pipeline(specs_by_name[m_name], feature_set=fset, use_wcg=False)
+        res = cross_validate(pipe, X_raw, y_raw, cv=rskf, scoring="accuracy", n_jobs=-1)
         acc = float(res["test_score"].mean())
         row[m_name] = round(acc, 4)
         accs.append(acc)
@@ -2132,251 +1017,20 @@ ablation_df = pl.DataFrame(ablation_rows)
 ablation_df
 
 # %%
-# Visualize ablation progression with direct end-of-line labels and horizontal step names
-fig, ax = plt.subplots(figsize=(10.8, 4.9), constrained_layout=True)
-x_steps = np.arange(len(ablation_sets), dtype=float)
-step_tick_labels = [
-    "1. Raw\nclean",
-    "2. + Title &\nFamily",
-    "3. + Per-Person\nFare & Ticket",
-    "4. Engineered\n(compact)",
-    "5. + Sparse Deck\n& TicketPrefix",
-]
-palette = {
-    "LogisticRegression": COLORS["train"],
-    "CalibratedSVC": COLORS["accent"],
-    "KNeighbors": COLORS["test"],
-    "RandomForest": COLORS["survived"],
-    "XGBoost": COLORS["ink"],
-}
-
-# Subtle vertical band spotlighting the selected compact feature set (Step 4)
-ax.axvspan(2.68, 3.32, color=COLORS["survived_soft"], alpha=0.35, zorder=0)
-
-end_points: list[tuple[float, str, str]] = []
-for m_name in ablation_models:
-    vals = ablation_df[m_name].to_numpy()
-    ax.plot(
-        x_steps,
-        vals,
-        marker="o",
-        linewidth=2.1,
-        markersize=6.4,
-        markeredgecolor=COLORS["canvas"],
-        markeredgewidth=1.2,
-        color=palette[m_name],
-        zorder=4,
-    )
-    end_points.append((float(vals[-1]), m_name, palette[m_name]))
-
-# De-overlap direct right-end labels cleanly
-end_points.sort(key=lambda item: item[0])
-min_sep = 0.0026
-adjusted_ys = [pt[0] for pt in end_points]
-for i in range(1, len(adjusted_ys)):
-    if adjusted_ys[i] - adjusted_ys[i - 1] < min_sep:
-        adjusted_ys[i] = adjusted_ys[i - 1] + min_sep
-
-for (y_end, m_name, color), y_adj in zip(end_points, adjusted_ys, strict=True):
-    if abs(y_adj - y_end) > 0.0005:
-        ax.plot(
-            [4.06, 4.16],
-            [y_end, y_adj],
-            color=COLORS["spine"],
-            linewidth=0.8,
-            zorder=2,
-        )
-    ax.text(
-        4.19,
-        y_adj,
-        f"{MODEL_LABELS.get(m_name, m_name)}  ({y_end:.1%})",
-        ha="left",
-        va="center",
-        fontsize=8.5,
-        fontweight="semibold" if m_name == "XGBoost" else "medium",
-        color=color,
-    )
-
-ymin, ymax = ax.get_ylim()
-y_top = max(ymax, max(adjusted_ys)) + 0.0052
-ax.set_ylim(ymin - 0.002, y_top)
-ax.text(
-    3.0,
-    y_top - 0.0008,
-    "Selected",
-    ha="center",
-    va="top",
-    fontsize=8.2,
-    fontweight="semibold",
-    color=COLORS["survived"],
-)
-
-ax.set_xlim(-0.22, 5.45)
-ax.set_xticks(x_steps)
-ax.set_xticklabels(step_tick_labels)
-ax.yaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=1))
-ax.set_ylabel("Mean 5\u00d710 RSKF accuracy")
-style_ax(ax, grid_axis="y", hide_left=True)
-
-add_figure_header(
-    fig,
-    "Compact Domain Features Lift Every Model Family",
-    (
-        "Leakage-free 5\u00d710 RSKF accuracy across ablation blocks · "
-        "Sparse Deck/TicketPrefix dummies hurt generalization"
-    ),
-)
+plot_ablation_progression(ablation_df, ablation_models)
 
 # %% [markdown]
 # The ablation confirms our design quantitatively:
-# * Adding `Title` + `FamilyGroup` lifts every model immediately (most dramatically `LogisticRegression`, +2.2 pp).
+# * Adding `Title` + `FamilyGroup` lifts every model immediately (most dramatically `Logistic Regression`, +2.2 pp).
 # * Adding `FarePerPerson` + `TicketGroupSize` and `HasCabin` + `IsChild` + `Pclass_Sex` pushes `engineered` to the top mean accuracy across all 5 families.
-# * Adding sparse `Deck_*` + `TicketPrefix_*` drops mean accuracy—especially for `LogisticRegression` and `KNeighbors`—confirming that compact domain indicators (`HasCabin`, `TicketGroupSize`) strictly dominate high-cardinality one-hot expansions on $N = 891$.
+# * Adding sparse `Deck_*` + `TicketPrefix_*` drops mean accuracy—especially for `Logistic Regression` and `K-Nearest Neighbors`—confirming that compact domain indicators (`HasCabin`, `TicketGroupSize`) strictly dominate high-cardinality one-hot expansions on $N = 891$.
 #
 # ### 5.3. Nested cross-validation, hyperparameter tuning & ensembling
 # To obtain an **unbiased** estimate of tuned-model and ensemble performance, we run **true nested 5x5 cross-validation**:
-# * Inside each outer training fold, `GridSearchCV` (inner 5-fold CV, `scoring="accuracy"`, `n_jobs=-1`) tunes each of the 7 pipelines over small-data regularization grids.
+# * Inside each outer training fold, `GridSearchCV` (inner 5-fold CV, `scoring="accuracy"`, `n_jobs=-1`) tunes each of the 7 pipelines over the small-data grids in `MODEL_SPECS`.
 # * Tuned base pipelines, **Hard Voting**, **Soft Voting**, and **Stacking** (`StackingClassifier` with L2 `LogisticRegression` meta-learner) are evaluated strictly on the held-out outer fold.
 
 # %%
-def build_tuning_specs(*, use_wcg: bool = False) -> list[tuple[str, Pipeline, dict[str, Any]]]:
-    """Return (name, pipeline, param_grid) tuples with small-data regularization grids."""
-    return [
-        (
-            "lr",
-            Pipeline(
-                [
-                    (
-                        "prep",
-                        TitanicPreprocessor(scale_numeric=True, use_oof_group_survival=use_wcg),
-                    ),
-                    ("clf", LogisticRegression(max_iter=1000)),
-                ]
-            ),
-            {"clf__C": [0.1, 0.5, 1.0, 3.0]},
-        ),
-        (
-            "svc",
-            Pipeline(
-                [
-                    (
-                        "prep",
-                        TitanicPreprocessor(scale_numeric=True, use_oof_group_survival=use_wcg),
-                    ),
-                    ("clf", CalibratedClassifierCV(SVC(kernel="rbf"), cv=5, ensemble=False)),
-                ]
-            ),
-            {"clf__estimator__C": [0.5, 1.0, 3.0], "clf__estimator__gamma": ["scale", 0.05]},
-        ),
-        (
-            "knn",
-            Pipeline(
-                [
-                    (
-                        "prep",
-                        TitanicPreprocessor(scale_numeric=True, use_oof_group_survival=use_wcg),
-                    ),
-                    ("clf", KNeighborsClassifier()),
-                ]
-            ),
-            {"clf__n_neighbors": [7, 11, 15], "clf__weights": ["uniform", "distance"]},
-        ),
-        (
-            "rf",
-            Pipeline(
-                [
-                    (
-                        "prep",
-                        TitanicPreprocessor(scale_numeric=False, use_oof_group_survival=use_wcg),
-                    ),
-                    ("clf", RandomForestClassifier(n_estimators=200, random_state=0, n_jobs=1)),
-                ]
-            ),
-            {"clf__max_depth": [6, 8, None], "clf__min_samples_leaf": [1, 2, 4]},
-        ),
-        (
-            "xgb",
-            Pipeline(
-                [
-                    (
-                        "prep",
-                        TitanicPreprocessor(scale_numeric=False, use_oof_group_survival=use_wcg),
-                    ),
-                    (
-                        "clf",
-                        XGBClassifier(
-                            n_estimators=150,
-                            subsample=0.8,
-                            colsample_bytree=0.8,
-                            random_state=0,
-                            eval_metric="logloss",
-                            n_jobs=1,
-                        ),
-                    ),
-                ]
-            ),
-            {
-                "clf__max_depth": [3, 5],
-                "clf__learning_rate": [0.03, 0.05],
-                "clf__min_child_weight": [2, 5],
-            },
-        ),
-        (
-            "lgb",
-            Pipeline(
-                [
-                    (
-                        "prep",
-                        TitanicPreprocessor(scale_numeric=False, use_oof_group_survival=use_wcg),
-                    ),
-                    (
-                        "clf",
-                        lgb.LGBMClassifier(
-                            n_estimators=150,
-                            subsample=0.8,
-                            colsample_bytree=0.8,
-                            verbosity=-1,
-                            random_state=0,
-                            n_jobs=1,
-                        ),
-                    ),
-                ]
-            ),
-            {
-                "clf__num_leaves": [7, 15],
-                "clf__learning_rate": [0.03, 0.05],
-                "clf__min_child_samples": [15, 25],
-            },
-        ),
-        (
-            "cat",
-            Pipeline(
-                [
-                    (
-                        "prep",
-                        TitanicPreprocessor(scale_numeric=False, use_oof_group_survival=use_wcg),
-                    ),
-                    (
-                        "clf",
-                        CatBoostClassifier(
-                            iterations=200,
-                            logging_level="Silent",
-                            random_seed=0,
-                            allow_writing_files=False,
-                            thread_count=1,
-                        ),
-                    ),
-                ]
-            ),
-            {
-                "clf__depth": [4, 6],
-                "clf__learning_rate": [0.03, 0.05],
-                "clf__l2_leaf_reg": [3, 7],
-            },
-        ),
-    ]
-
-
 def run_nested_cv_evaluation(
     X: pl.DataFrame,
     y: np.ndarray,
@@ -2385,11 +1039,11 @@ def run_nested_cv_evaluation(
 ) -> tuple[
     pl.DataFrame, dict[str, np.ndarray], dict[str, np.ndarray], list[tuple[np.ndarray, Any]]
 ]:
-    """Run unbiased 5x5 nested CV for all 7 models plus Hard Vote, Soft Vote, and Stacking."""
+    """Run unbiased 5x5 nested CV for all 7 models plus Hard Voting, Soft Voting, and Stacking."""
     outer_cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=0)
     inner_cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    base_names = [name for name, _, _ in build_tuning_specs(use_wcg=use_wcg)]
-    all_names = [*base_names, "hard_vote", "soft_vote", "stacking"]
+    base_names = [spec.name for spec in MODEL_SPECS]
+    all_names = [*base_names, "Hard Voting", "Soft Voting", "Stacking"]
 
     oof_probs: dict[str, np.ndarray] = {n: np.zeros(len(y), dtype=float) for n in all_names}
     oof_preds: dict[str, np.ndarray] = {n: np.zeros(len(y), dtype=int) for n in all_names}
@@ -2401,25 +1055,26 @@ def run_nested_cv_evaluation(
         X_va = X[va_idx]
         tuned_estimators: list[tuple[str, Any]] = []
 
-        for name, pipe, grid in build_tuning_specs(use_wcg=use_wcg):
-            gs = GridSearchCV(pipe, grid, cv=inner_cv, scoring="accuracy", n_jobs=-1)
+        for spec in MODEL_SPECS:
+            pipe = build_pipeline(spec, feature_set="engineered", use_wcg=use_wcg)
+            gs = GridSearchCV(pipe, spec.param_grid, cv=inner_cv, scoring="accuracy", n_jobs=-1)
             gs.fit(X_tr, y_tr)
             best_est = gs.best_estimator_
-            tuned_estimators.append((name, best_est))
+            tuned_estimators.append((spec.slug, best_est))
             prob = np.asarray(best_est.predict_proba(X_va))[:, 1]
-            oof_probs[name][va_idx] = prob
-            oof_preds[name][va_idx] = (prob >= 0.5).astype(int)
+            oof_probs[spec.name][va_idx] = prob
+            oof_preds[spec.name][va_idx] = (prob >= 0.5).astype(int)
 
         # Ensembles fitted strictly on the outer training fold
         soft_vote = VotingClassifier(estimators=tuned_estimators, voting="soft")
         soft_vote.fit(X_tr, y_tr)
         soft_p = np.asarray(soft_vote.predict_proba(X_va))[:, 1]
-        oof_probs["soft_vote"][va_idx] = soft_p
-        oof_preds["soft_vote"][va_idx] = (soft_p >= 0.5).astype(int)
+        oof_probs["Soft Voting"][va_idx] = soft_p
+        oof_preds["Soft Voting"][va_idx] = (soft_p >= 0.5).astype(int)
         fold_soft_models.append((va_idx, soft_vote))
 
         hard_p = (np.mean([oof_preds[n][va_idx] for n in base_names], axis=0) >= 0.5).astype(int)
-        oof_preds["hard_vote"][va_idx] = hard_p
+        oof_preds["Hard Voting"][va_idx] = hard_p
 
         stack = StackingClassifier(
             estimators=tuned_estimators,
@@ -2429,8 +1084,8 @@ def run_nested_cv_evaluation(
         )
         stack.fit(X_tr, y_tr)
         stack_p = np.asarray(stack.predict_proba(X_va))[:, 1]
-        oof_probs["stacking"][va_idx] = stack_p
-        oof_preds["stacking"][va_idx] = (stack_p >= 0.5).astype(int)
+        oof_probs["Stacking"][va_idx] = stack_p
+        oof_preds["Stacking"][va_idx] = (stack_p >= 0.5).astype(int)
 
     elapsed = time.perf_counter() - t0
     print(f"Nested 5x5 CV completed in {elapsed:.1f}s (use_wcg={use_wcg}).")
@@ -2438,8 +1093,8 @@ def run_nested_cv_evaluation(
     rows = []
     for name in all_names:
         acc = float(accuracy_score(y, oof_preds[name]))
-        auc = None if name == "hard_vote" else float(roc_auc_score(y, oof_probs[name]))
-        brier = None if name == "hard_vote" else float(brier_score_loss(y, oof_probs[name]))
+        auc = None if name == "Hard Voting" else float(roc_auc_score(y, oof_probs[name]))
+        brier = None if name == "Hard Voting" else float(brier_score_loss(y, oof_probs[name]))
         rows.append(
             {
                 "Model": name,
@@ -2452,12 +1107,15 @@ def run_nested_cv_evaluation(
     return summary, oof_probs, oof_preds, fold_soft_models
 
 
+# %%
 inductive_summary, ind_oof_probs, ind_oof_preds, ind_fold_models = run_nested_cv_evaluation(
     X_raw, y_raw, use_wcg=False
 )
 inductive_summary
 
 # %% [markdown]
+# **Nested-CV takeaway:** Under unbiased outer folds, the top single models (`Random Forest` and `LightGBM`, `83.1%`) and `Soft Voting` (`82.7%`, within 3 passengers on $N = 891$) sit tightly clustered around ~83% accuracy. `Soft Voting` pairs strong ranking (`0.867` AUC) and probability calibration (`0.124` Brier) with lower variance across all 4 architectural families, making it the cleanest ensemble to diagnose in Step 5.4.
+#
 # ### 5.4. Out-of-fold interpretability & error analysis
 # Before adding any new signal, let's inspect **which raw columns drive the inductive Soft Voting ensemble** (via OOF permutation importance across outer validation folds), check **probability calibration and threshold sensitivity**, and locate **where errors concentrate**.
 
@@ -2488,278 +1146,12 @@ perm_df = pl.DataFrame(
     }
 ).sort("Mean Acc Drop", descending=True)
 
-perm_feature_labels = {
-    "Sex": "Sex",
-    "Name": "Name (Title)",
-    "Pclass": "Passenger Class",
-    "Age": "Age",
-    "SibSp": "Siblings / Spouses",
-    "Parch": "Parents / Children",
-    "TicketGroupSize": "Ticket Group Size",
-    "Embarked": "Port of Embarkation",
-    "Fare": "Fare",
-    "Cabin": "Cabin (HasCabin)",
-}
-
-fig, ax = plt.subplots(figsize=(10.6, 4.9), constrained_layout=True)
-y_pos = np.arange(len(perm_df), dtype=float)
-raw_names = perm_df["Raw Column"].to_list()
-drops = perm_df["Mean Acc Drop"].to_numpy()
-sds = perm_df["SD Across Folds"].to_numpy()
-is_driver = drops > 0.005
-row_colors = [COLORS["train"] if flag else COLORS["perished"] for flag in is_driver]
-
-x_min = min(-0.015, float(np.min(drops - sds)) - 0.005)
-x_max = float(np.max(drops + sds)) + 0.022
-
-ax.hlines(y_pos, x_min, x_max, color=COLORS["grid"], linewidth=0.75, zorder=1)
-ax.axvline(0.0, color=COLORS["slate"], linewidth=0.9, alpha=0.7, zorder=2)
-
-for idx, (drop, sd, color, driver) in enumerate(
-    zip(drops, sds, row_colors, is_driver, strict=True)
-):
-    ax.hlines(
-        idx,
-        drop - sd,
-        drop + sd,
-        color=color,
-        linewidth=5.8,
-        alpha=0.18 if driver else 0.25,
-        capstyle="round",
-        zorder=2,
-    )
-    ax.hlines(idx, 0.0, drop, color=color, linewidth=2.2, zorder=3)
-    ax.scatter(
-        drop,
-        idx,
-        color=color,
-        s=78,
-        edgecolors=COLORS["canvas"],
-        linewidths=1.3,
-        zorder=5,
-    )
-    label_x = max(drop + sd, 0.0) + 0.0035
-    ax.text(
-        label_x,
-        idx,
-        f"{drop:+.1%}",
-        ha="left",
-        va="center",
-        fontsize=8.5,
-        fontweight="semibold" if driver else "normal",
-        color=COLORS["ink"] if driver else COLORS["muted"],
-    )
-
-ax.set_yticks(y_pos)
-ax.set_yticklabels([perm_feature_labels.get(c, c) for c in raw_names], color=COLORS["ink"])
-ax.invert_yaxis()
-ax.set_xlim(x_min, x_max)
-ax.xaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=1))
-ax.set_xlabel("Mean out-of-fold accuracy drop when permuted")
-style_ax(ax, grid_axis="x", hide_left=True, hide_bottom=True)
-
-add_figure_header(
-    fig,
-    "Sex, Title, Class, Age & Family Drive Ensemble Accuracy",
-    (
-        "Out-of-fold permutation importance for the inductive Soft Voting ensemble · "
-        "Shaded pills = ±1 SD across 5 outer folds"
-    ),
-    legend_handles=[
-        Line2D(
-            [0],
-            [0],
-            marker="o",
-            linestyle="None",
-            markersize=7.0,
-            markerfacecolor=COLORS["train"],
-            markeredgecolor=COLORS["canvas"],
-            markeredgewidth=1.0,
-            label="Primary driver (> 0.5 pp drop)",
-        ),
-        Line2D(
-            [0],
-            [0],
-            marker="o",
-            linestyle="None",
-            markersize=7.0,
-            markerfacecolor=COLORS["perished"],
-            markeredgecolor=COLORS["canvas"],
-            markeredgewidth=1.0,
-            label="Marginal / redundant input",
-        ),
-    ],
-)
+plot_permutation_importance(perm_df)
 
 # %%
-# 3-panel OOF diagnostic figure: Confusion Matrix, Calibration Curve, Threshold Sensitivity
-soft_prob = ind_oof_probs["soft_vote"]
-soft_pred = ind_oof_preds["soft_vote"]
-cm = confusion_matrix(y_raw, soft_pred)
-cm_norm = cm / cm.sum(axis=1, keepdims=True)
-prob_true, prob_pred = calibration_curve(y_raw, soft_prob, n_bins=8, strategy="quantile")
-brier_val = float(brier_score_loss(y_raw, soft_prob))
-
-thresholds = np.linspace(0.30, 0.70, 81)
-thresh_accs = np.array([accuracy_score(y_raw, (soft_prob >= t).astype(int)) for t in thresholds])
-best_t_idx = int(np.argmax(thresh_accs))
-best_t = float(thresholds[best_t_idx])
-acc_at_half = float(accuracy_score(y_raw, soft_pred))
-
-fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(13.6, 4.9), constrained_layout=True)
-
-# Panel 1: Theme-matched Confusion Matrix
-annot_labels = np.array(
-    [[f"{cm[i, j]}\n({cm_norm[i, j]:.1%})" for j in range(2)] for i in range(2)]
-)
-sns.heatmap(
-    cm_norm,
-    ax=ax1,
-    annot=annot_labels,
-    fmt="",
-    cmap=CONFUSION_CMAP,
-    vmin=0.0,
-    vmax=1.0,
-    cbar=False,
-    square=True,
-    linewidths=3.5,
-    linecolor=COLORS["canvas"],
-    annot_kws={"size": 10.2, "weight": "semibold"},
-)
-ax1.set_xticklabels(["Predicted\nPerished", "Predicted\nSurvived"])
-ax1.set_yticklabels(["Actual\nPerished", "Actual\nSurvived"], rotation=0)
-ax1.set_title(f"Confusion Matrix · Acc = {acc_at_half:.1%}", loc="left", color=COLORS["slate"])
-
-# Panel 2: Reliability / Calibration Curve + Prediction Density Strip
-diag = np.linspace(0.0, 1.0, 50)
-ax2.fill_between(
-    diag,
-    np.clip(diag - 0.05, 0.0, 1.0),
-    np.clip(diag + 0.05, 0.0, 1.0),
-    color=COLORS["track"],
-    alpha=0.9,
-    zorder=0,
-)
-ax2.plot(
-    [0, 1],
-    [0, 1],
-    linestyle=(0, (4, 3)),
-    color=COLORS["muted"],
-    linewidth=1.0,
-    zorder=1,
-)
-hist_counts, hist_edges = np.histogram(soft_prob, bins=16, range=(0.0, 1.0))
-hist_heights = 0.14 * (hist_counts / max(int(hist_counts.max()), 1))
-ax2.bar(
-    hist_edges[:-1],
-    hist_heights,
-    width=np.diff(hist_edges) * 0.86,
-    align="edge",
-    color=COLORS["train"],
-    alpha=0.18,
-    linewidth=0,
-    zorder=2,
-)
-ax2.plot(
-    prob_pred,
-    prob_true,
-    marker="o",
-    linewidth=2.1,
-    markersize=6.6,
-    markeredgecolor=COLORS["canvas"],
-    markeredgewidth=1.2,
-    color=COLORS["train"],
-    zorder=4,
-)
-ax2.text(
-    0.04,
-    0.94,
-    f"Soft Vote\nBrier = {brier_val:.3f}",
-    ha="left",
-    va="top",
-    fontsize=8.6,
-    fontweight="semibold",
-    color=COLORS["train"],
-)
-ax2.text(
-    0.96,
-    0.17,
-    "Prediction density",
-    ha="right",
-    va="bottom",
-    fontsize=7.6,
-    color=COLORS["muted"],
-)
-ax2.set_xlim(0, 1)
-ax2.set_ylim(0, 1)
-ax2.set_box_aspect(1)
-ax2.set_xlabel("Mean predicted survival prob.")
-ax2.set_ylabel("Observed survival fraction")
-ax2.set_title("Probability Calibration", loc="left", color=COLORS["slate"])
-style_ax(ax2, grid_axis="both")
-
-# Panel 3: Threshold Sensitivity with direct callouts
-y_floor = float(np.min(thresh_accs)) - 0.004
-y_ceil = float(np.max(thresh_accs)) + 0.0065
-ax3.fill_between(thresholds, y_floor, thresh_accs, color=COLORS["survived"], alpha=0.09, zorder=1)
-ax3.plot(thresholds, thresh_accs, color=COLORS["survived"], linewidth=2.1, zorder=3)
-ax3.axvline(0.5, color=COLORS["muted"], linestyle=(0, (4, 3)), linewidth=1.0, zorder=2)
-ax3.scatter(
-    [0.5],
-    [acc_at_half],
-    color=COLORS["train"],
-    s=58,
-    edgecolors=COLORS["canvas"],
-    linewidths=1.2,
-    zorder=5,
-)
-ax3.scatter(
-    [best_t],
-    [thresh_accs[best_t_idx]],
-    color=COLORS["test"],
-    s=58,
-    edgecolors=COLORS["canvas"],
-    linewidths=1.2,
-    zorder=5,
-)
-ax3.text(
-    0.488,
-    y_floor + 0.0022,
-    f"Default t = 0.50\n{acc_at_half:.1%} acc",
-    ha="right",
-    va="bottom",
-    fontsize=8.2,
-    fontweight="semibold",
-    color=COLORS["train"],
-)
-ax3.annotate(
-    f"Noisy edge peak\nt = {best_t:.2f} ({thresh_accs[best_t_idx]:.1%})",
-    xy=(best_t, float(thresh_accs[best_t_idx])),
-    xytext=(0.652, y_ceil - 0.0014),
-    ha="right",
-    va="top",
-    fontsize=8.1,
-    fontweight="medium",
-    color=COLORS["test"],
-    arrowprops={"arrowstyle": "-", "color": COLORS["test"], "linewidth": 0.9, "alpha": 0.8},
-)
-ax3.set_ylim(y_floor, y_ceil)
-ax3.set_xlim(0.29, 0.71)
-ax3.set_box_aspect(1)
-ax3.yaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=1))
-ax3.set_xlabel("Decision threshold")
-ax3.set_ylabel("OOF accuracy")
-ax3.set_title("Threshold Sensitivity", loc="left", color=COLORS["slate"])
-style_ax(ax3, grid_axis="both")
-
-add_figure_header(
-    fig,
-    "Out-of-Fold Diagnostics: Inductive Soft Voting Ensemble",
-    (
-        f"Well-calibrated probabilities (Brier = {brier_val:.3f}) · "
-        f"Noisy edge peak at t = {best_t:.2f} argues for keeping t = 0.50"
-    ),
-)
+soft_prob = ind_oof_probs["Soft Voting"]
+soft_pred = ind_oof_preds["Soft Voting"]
+plot_oof_diagnostics(y_raw, soft_prob, soft_pred)
 
 # %%
 # OOF subgroup error analysis: where do the remaining errors concentrate?
@@ -2800,45 +1192,31 @@ subgroup_errors
 # * On **training rows**, each passenger's own label is subtracted out (leave-one-out).
 # * On **validation and test rows**, only the current training fold's labels are consulted; passengers with no woman/child group-mate in the training fold receive a neutral `0.5`.
 #
-# To be fully transparent about the **inductive vs. shared-ticket trade-off**, we evaluate **Inductive (`engineered`)** vs. **Group-Aware (`engineered + OOF WCG`)** side-by-side on **both** `RepeatedStratifiedKFold` (matching Titanic's shared-ticket test split) and `StratifiedGroupKFold` (strict unseen-ticket generalization).
+# To be fully transparent about the **inductive vs. shared-ticket trade-off**, we reuse the inductive scores from `baseline_df` and evaluate **Group-Aware (`engineered + OOF WCG`)** side by side on **both** `RepeatedStratifiedKFold` (matching Titanic's shared-ticket test split) and `StratifiedGroupKFold` (strict unseen-ticket generalization).
 
 # %%
-compare_rows = []
-for name in [
-    "LogisticRegression",
-    "CalibratedSVC",
-    "KNeighbors",
-    "RandomForest",
-    "XGBoost",
-    "LightGBM",
-    "CatBoost",
-]:
-    ind_pipe = dict(build_baseline_pipelines(feature_set="engineered", use_wcg=False))[name]
-    wcg_pipe = dict(build_baseline_pipelines(feature_set="engineered", use_wcg=True))[name]
+ind_lookup = {
+    str(model): (float(rskf_acc), float(sgkf_acc))
+    for model, rskf_acc, sgkf_acc in baseline_df.select("Model", "RSKF Acc", "SGKF Acc").iter_rows()
+}
 
-    ind_rskf = float(
-        cross_validate(ind_pipe, X_raw, y_raw, cv=rskf, scoring="accuracy", n_jobs=-1)[
-            "test_score"
-        ].mean()
-    )
+compare_rows = []
+for spec in MODEL_SPECS:
+    wcg_pipe = build_pipeline(spec, feature_set="engineered", use_wcg=True)
     wcg_rskf = float(
         cross_validate(wcg_pipe, X_raw, y_raw, cv=rskf, scoring="accuracy", n_jobs=-1)[
             "test_score"
         ].mean()
-    )
-    ind_sgkf = float(
-        cross_validate(
-            ind_pipe, X_raw, y_raw, cv=sgkf, groups=ticket_groups, scoring="accuracy", n_jobs=-1
-        )["test_score"].mean()
     )
     wcg_sgkf = float(
         cross_validate(
             wcg_pipe, X_raw, y_raw, cv=sgkf, groups=ticket_groups, scoring="accuracy", n_jobs=-1
         )["test_score"].mean()
     )
+    ind_rskf, ind_sgkf = ind_lookup[spec.name]
     compare_rows.append(
         {
-            "Model": name,
+            "Model": spec.name,
             "Inductive RSKF": round(ind_rskf, 4),
             "Group-Aware RSKF": round(wcg_rskf, 4),
             "RSKF Delta": round(wcg_rskf - ind_rskf, 4),
@@ -2864,63 +1242,78 @@ wcg_summary
 
 # %%
 # Side-by-side summary of Inductive vs. Group-Aware nested-CV ensemble results
+ensemble_names = ("Hard Voting", "Soft Voting", "Stacking")
 ensemble_comparison = pl.DataFrame(
     {
-        "Ensemble": ["Hard Voting", "Soft Voting", "Stacking"],
+        "Ensemble": list(ensemble_names),
         "Inductive Nested Acc": [
-            round(float(accuracy_score(y_raw, ind_oof_preds[k])), 4)
-            for k in ("hard_vote", "soft_vote", "stacking")
+            round(float(accuracy_score(y_raw, ind_oof_preds[name])), 4) for name in ensemble_names
         ],
         "Inductive Brier": [
-            None,
-            round(float(brier_score_loss(y_raw, ind_oof_probs["soft_vote"])), 4),
-            round(float(brier_score_loss(y_raw, ind_oof_probs["stacking"])), 4),
+            None
+            if name == "Hard Voting"
+            else round(float(brier_score_loss(y_raw, ind_oof_probs[name])), 4)
+            for name in ensemble_names
         ],
         "Group-Aware Nested Acc": [
-            round(float(accuracy_score(y_raw, wcg_oof_preds[k])), 4)
-            for k in ("hard_vote", "soft_vote", "stacking")
+            round(float(accuracy_score(y_raw, wcg_oof_preds[name])), 4) for name in ensemble_names
         ],
         "Group-Aware Brier": [
-            None,
-            round(float(brier_score_loss(y_raw, wcg_oof_probs["soft_vote"])), 4),
-            round(float(brier_score_loss(y_raw, wcg_oof_probs["stacking"])), 4),
+            None
+            if name == "Hard Voting"
+            else round(float(brier_score_loss(y_raw, wcg_oof_probs[name])), 4)
+            for name in ensemble_names
         ],
     }
 )
 ensemble_comparison
 
+# %% [markdown]
+# **Final model choice:** Adding fold-isolated `WCG_Survival` lifts every ensemble by **+2.1 to +2.8 pp** on nested CV. Although `Calibrated SVC` (`85.3%`) and `Hard Voting` (`85.2%`) edge `Soft Voting` (`84.9%`) by 3-4 passengers on discrete OOF accuracy, **Group-Aware Soft Voting** ties for the **lowest Brier score (`0.114`)** and **leads all ensembles on ROC-AUC (`0.883`)** while averaging calibrated probabilities across all 4 model families—reducing single-split variance on the 418-row test set.
+
 # %%
 # Fit final tuned Group-Aware Soft Voting ensemble on all 891 labeled passengers
 final_inner_cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
 final_estimators: list[tuple[str, Any]] = []
-for name, pipe, grid in build_tuning_specs(use_wcg=True):
-    gs = GridSearchCV(pipe, grid, cv=final_inner_cv, scoring="accuracy", n_jobs=-1)
+tuned_rows: list[dict[str, Any]] = []
+
+for spec in MODEL_SPECS:
+    pipe = build_pipeline(spec, feature_set="engineered", use_wcg=True)
+    gs = GridSearchCV(pipe, spec.param_grid, cv=final_inner_cv, scoring="accuracy", n_jobs=-1)
     gs.fit(X_raw, y_raw)
-    print(f"Tuned {name:3s} (5-fold CV Acc={gs.best_score_:.4f}): {gs.best_params_}")
-    final_estimators.append((name, gs.best_estimator_))
+    final_estimators.append((spec.slug, gs.best_estimator_))
+    clean_params = ", ".join(f"{k.split('__')[-1]}={v}" for k, v in sorted(gs.best_params_.items()))
+    tuned_rows.append(
+        {
+            "Model": spec.name,
+            "Family": spec.family,
+            "5-Fold CV Acc": round(float(gs.best_score_), 4),
+            "Selected Hyperparameters": clean_params,
+        }
+    )
 
 final_ensemble = VotingClassifier(estimators=final_estimators, voting="soft")
 final_ensemble.fit(X_raw, y_raw)
 
 test_probs = np.asarray(final_ensemble.predict_proba(X_test_raw))[:, 1]
 test_pred_arr = (test_probs >= 0.5).astype(int)
-test_predictions = pl.Series("Survived", test_pred_arr)
-
-print(
-    f"\nTrain survival rate:          {float(y_raw.mean()):.1%}\n"
-    f"Predicted test survival rate: {float(test_pred_arr.mean()):.1%}"
-)
-print(test_predictions.value_counts(normalize=True).sort("Survived"))
 
 output_dir = Path("../output")
 output_dir.mkdir(parents=True, exist_ok=True)
 submission_path = output_dir / "submission.csv"
-submit = pl.DataFrame({"PassengerId": X_test_raw["PassengerId"], "Survived": test_predictions})
+submit = pl.DataFrame({"PassengerId": X_test_raw["PassengerId"], "Survived": test_pred_arr})
 submit.write_csv(submission_path)
-print(f"\nSaved {len(submit)} predictions to {submission_path}")
+
+print(
+    f"Saved {len(submit)} predictions to {submission_path} | "
+    f"Train survival: {float(y_raw.mean()):.1%} vs. Predicted test survival: "
+    f"{float(test_pred_arr.mean()):.1%} ({int(test_pred_arr.sum())} survived, "
+    f"{int((test_pred_arr == 0).sum())} perished)"
+)
+pl.DataFrame(tuned_rows).sort("5-Fold CV Acc", descending=True)
 
 # %% [markdown]
-# ## Conclusions & Changelog
+# ## Conclusions & Changelog <a id="conclusions"></a>
 #
 # ### Key pragmatic takeaways
 # 1. **Pipeline discipline beats intuition:** moving all learned preprocessing inside scikit-learn `Pipeline`s and evaluating tuned ensembles with true nested CV eliminates both fold leakage and hyperparameter selection bias.
@@ -2928,7 +1321,11 @@ print(f"\nSaved {len(submit)} predictions to {submission_path}")
 # 3. **Know your evaluation regime:** comparing `RepeatedStratifiedKFold` against `StratifiedGroupKFold` exposes the exact trade-off between strictly inductive generalization (~83% nested CV) and fold-isolated Woman-Child-Group survival (~85% nested CV on Titanic's 36.4% shared-ticket split).
 #
 # ### Changelog
-# * **v4:** Replaced pre-CV transforms, `IsolationForest` pruning, and `encode_dummies` with a single leakage-free `TitanicPreprocessor` (`OneHotEncoder(handle_unknown="ignore")`, conditional `(Pclass, Embarked)` `Fare` imputation, `FarePerPerson`, `TicketGroupSize`, `HasCabin`, `IsChild (<=12)`, `AgeMissing`, `FamilyGroup`, targeted numeric scaling); replaced bin-biased JSD & repetitive unequal-$N$ $\chi^2$ cells with adversarial validation, KS tests, and effect sizes (ANOVA $\eta^2$, Cramér's $V$); added `LogisticRegression` and `CalibratedSVC` alongside trees & KNN; switched to 5x10 `RepeatedStratifiedKFold`, `StratifiedGroupKFold`, systematic feature ablation, true nested 5x5 CV, `StackingClassifier`, OOF permutation importance, calibration/threshold/error diagnostics, and fold-isolated Woman-Child-Group survival; removed global warning suppression and fixed font warnings.
+# * **v5:** Extracted ~1,550 lines of Matplotlib theme, figure builders, and stats helpers into [`titanic_helpers/`](./titanic_helpers/) to keep the notebook focused on analysis and modeling; unified all 7 models, scaling policies, and tuning grids into `MODEL_SPECS` with consistent human-readable names across tables and charts; made `FEATURE_SETS` declarative and reused `baseline_df` in Step 6.1; configured Polars HTML display without column/row clipping, replaced `describe()` dumps with a compact schema summary, added an upfront *Results at a Glance* box and missing section takeaways, and reframed diff-style prose as standalone design rationale.
+# * **v4:**
+#   * **Leakage-free pipeline:** Replaced pre-CV transforms, `IsolationForest` pruning, and `encode_dummies` with `TitanicPreprocessor` (`OneHotEncoder(handle_unknown="ignore")`, conditional `(Pclass, Embarked)` `Fare` imputation, `FarePerPerson`, `TicketGroupSize`, `HasCabin`, `IsChild (<=12)`, `AgeMissing`, `FamilyGroup`, targeted numeric scaling).
+#   * **Rigorous EDA & shift checks:** Replaced bin-biased JSD and unequal-$N$ $\chi^2$ cells with adversarial validation, KS tests, and scale-invariant effect sizes (ANOVA $\eta^2$, Cramér's $V$).
+#   * **Modeling & diagnostics:** Added `Logistic Regression` and `Calibrated SVC` alongside trees and KNN; adopted 5x10 `RepeatedStratifiedKFold`, `StratifiedGroupKFold`, systematic feature ablation, true nested 5x5 CV, `StackingClassifier`, OOF permutation importance, calibration/threshold/error diagnostics, and fold-isolated Woman-Child-Group survival; removed global warning suppression and fixed font warnings.
 # * **v3:** Migrated data manipulation and feature engineering from `pandas` to `polars`.
 # * **v2:** Modernized for Python 3.14; replaced sample-vector JSD with bootstrap histogram/PMF JSD; fixed 1-way ANOVA (`Continuous ~ C(Group)`) and $\chi^2$ categorical analysis; added `IterativeImputer` (MICE), `Pipeline(StandardScaler(), ...)`, and `StratifiedShuffleSplit`.
 # * **v1:** Initial submission.
