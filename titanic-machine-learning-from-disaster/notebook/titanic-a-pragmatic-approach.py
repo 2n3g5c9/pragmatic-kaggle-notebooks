@@ -16,7 +16,6 @@
 
 # %% [markdown]
 # # Titanic: A Pragmatic Approach
-# > Not intended to be read by the absolute beginner.
 #
 # Overview of the problem: https://www.kaggle.com/competitions/titanic
 #
