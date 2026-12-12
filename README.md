@@ -30,6 +30,14 @@
 
 - [Titanic: Machine Learning from Disaster](./titanic-machine-learning-from-disaster/notebook/titanic-a-pragmatic-approach.ipynb) ([`.py`](./titanic-machine-learning-from-disaster/notebook/titanic-a-pragmatic-approach.py))
 
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./img/example-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./img/example-light.png">
+    <img width="760" src="./img/example-light.png" alt="Titanic Stage-2 Hierarchical GLMM subgroup error shift and Mondrian conformal prediction sets">
+  </picture>
+</div>
+
 ## 🏁 Getting started
 
 ### Prerequisites
@@ -69,7 +77,8 @@ Common [`justfile`](./justfile) recipes (`just` lists all):
 just setup       # Sync environment and install prek hooks
 just lab         # Launch JupyterLab
 just sync        # Sync paired .ipynb / .py files and format code cells
-just check       # Run sync-check, ruff lint/format, ty, and uv audit
+just test        # Run headless plotting & theme tests (pytest -W error)
+just check       # Run sync-check, ruff lint/format, ty, pytest, and uv audit
 just hooks       # Run all prek hooks across tracked files
 ```
 
@@ -77,7 +86,8 @@ just hooks       # Run all prek hooks across tracked files
 
 - [Python 3.14](https://www.python.org/) & [uv](https://docs.astral.sh/uv/): Python runtime, dependency locking, and `uv audit`.
 - [JupyterLab 4](https://jupyter.org/) & [Jupytext](https://jupytext.readthedocs.io/): Interactive notebooks paired with `py:percent` scripts.
-- [Ruff](https://docs.astral.sh/ruff/), [ty](https://docs.astral.sh/ty/), & [prek](https://prek.j178.dev/): Linting, formatting, type checking, and Git hooks.
+- [Ruff](https://docs.astral.sh/ruff/), [ty](https://docs.astral.sh/ty/), [pytest](https://docs.pytest.org/), & [prek](https://prek.j178.dev/): Linting, formatting, type checking, headless figure tests, and Git hooks.
+- [`kaggle_style`](./src/kaggle_style/): Shared warm-neutral light/dark Matplotlib theme, editorial figure chrome, and inline-styled HTML tables (`HtmlTable`).
 - [Polars](https://pola.rs/), [NumPy](https://numpy.org/), [SciPy](https://scipy.org/), [scikit-learn](https://scikit-learn.org/), [XGBoost](https://xgboost.readthedocs.io/), [LightGBM](https://lightgbm.readthedocs.io/), [CatBoost](https://github.com/catboost/catboost), [GPBoost](https://github.com/fabsig/GPBoost), [PyTabKit](https://github.com/dholzmueller/pytabkit), [TabICL](https://github.com/soda-inria/tabicl), [PyTorch](https://pytorch.org/), [Matplotlib](https://matplotlib.org/), and [seaborn](https://seaborn.pydata.org/).
 
 ## 📃 License
