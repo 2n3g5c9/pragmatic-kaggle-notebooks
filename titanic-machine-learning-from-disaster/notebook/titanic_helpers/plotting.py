@@ -1,4 +1,4 @@
-"""Crisp Modern Editorial plotting design system and figure builders for Titanic."""
+"""Matplotlib theme and figure builders for the Titanic notebook."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from matplotlib.layout_engine import ConstrainedLayoutEngine
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from matplotlib.ticker import FuncFormatter, PercentFormatter
+from matplotlib.typing import LineStyleType
 from sklearn.calibration import calibration_curve
 from sklearn.metrics import accuracy_score, brier_score_loss, confusion_matrix
 
@@ -24,7 +25,6 @@ from titanic_helpers.stats import pairwise_corr
 
 COLORS: dict[str, str] = {
     "canvas": "#FFFFFF",
-    "surface": "#F8FAFC",
     "track": "#F1F5F9",
     "grid": "#EEF2F6",
     "spine": "#CBD5E1",
@@ -32,26 +32,24 @@ COLORS: dict[str, str] = {
     "slate": "#334155",
     "ink": "#0F172A",
     "train": "#1D4ED8",
-    "train_soft": "#DBEAFE",
     "test": "#B45309",
-    "test_soft": "#FEF3C7",
     "survived": "#0F766E",
     "survived_soft": "#CCFBF1",
     "perished": "#94A3B8",
     "perished_dark": "#475569",
-    "missing": "#DC2626",
-    "present": "#F1F5F9",
     "accent": "#4F46E5",
 }
 
 CORR_CMAP = LinearSegmentedColormap.from_list(
-    "editorial_diverging",
+    "corr_diverging",
     ["#B91C1C", "#F87171", "#F8FAFC", "#5EEAD4", "#0F766E"],
 )
 CONFUSION_CMAP = LinearSegmentedColormap.from_list(
-    "editorial_cobalt",
+    "confusion_blue",
     ["#F8FAFC", "#DBEAFE", "#93C5FD", "#3B82F6", "#1D4ED8"],
 )
+
+DASHED_RULE: tuple[int, tuple[int, int]] = (0, (4, 3))
 
 SURVIVAL_LABELS: dict[int, str] = {0: "Did not survive", 1: "Survived"}
 EMBARKED_LABELS: dict[str, str] = {"S": "Southampton", "C": "Cherbourg", "Q": "Queenstown"}
@@ -80,8 +78,8 @@ ABLATION_PALETTE: dict[str, str] = {
 }
 
 
-def apply_editorial_theme() -> None:
-    """Apply the notebook's Crisp Modern Editorial seaborn/matplotlib theme."""
+def apply_theme() -> None:
+    """Apply the notebook's Matplotlib/Seaborn visual theme."""
     sns.set_theme(
         style="white",
         rc={
@@ -126,14 +124,38 @@ def apply_editorial_theme() -> None:
     )
 
 
-def style_ax(
+def _marker_handle(color: str, label: str, *, marker: str = "o", size: float = 7.2) -> Line2D:
+    return Line2D(
+        [0],
+        [0],
+        marker=marker,
+        linestyle="None",
+        markersize=size,
+        markerfacecolor=color,
+        markeredgecolor=COLORS["canvas"],
+        markeredgewidth=1.0,
+        label=label,
+    )
+
+
+def _line_handle(
+    color: str,
+    label: str,
+    *,
+    linewidth: float = 2.0,
+    linestyle: LineStyleType = "-",
+) -> Line2D:
+    return Line2D([0], [0], color=color, linewidth=linewidth, linestyle=linestyle, label=label)
+
+
+def _style_ax(
     ax: Axes,
     *,
     grid_axis: str | None = "y",
     hide_left: bool = False,
     hide_bottom: bool = False,
 ) -> Axes:
-    """Apply crisp editorial spine and whisper-light grid styling to an Axes."""
+    """Hide top/right spines and configure subtle gridlines."""
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.spines["left"].set_visible(not hide_left)
@@ -148,22 +170,17 @@ def style_ax(
     return ax
 
 
-def add_figure_header(
+def _add_header(
     fig: Figure,
     title: str,
     subtitle: str | None = None,
     *,
     legend_handles: Sequence[Artist] | None = None,
-    legend_ncol: int | None = None,
     left: float = 0.012,
-    extra_top_in: float = 0.0,
 ) -> None:
-    """Reserve a uniform inch-scaled editorial header band (title, subtitle, optional legend)."""
+    """Reserve a uniform inch-scaled header band for title, subtitle, and optional legend."""
     _, fig_h = fig.get_size_inches()
-    has_sub = bool(subtitle)
-    has_leg = bool(legend_handles)
-
-    header_in = 0.42 + (0.28 if has_sub else 0.0) + (0.30 if has_leg else 0.0) + extra_top_in
+    header_in = 0.42 + (0.28 if subtitle else 0.0) + (0.30 if legend_handles else 0.0)
     body_top = max(0.55, 1.0 - header_in / fig_h)
 
     engine = fig.get_layout_engine()
@@ -191,7 +208,6 @@ def add_figure_header(
             ha="left",
             va="top",
             fontsize=9.3,
-            fontweight="normal",
             color=COLORS["muted"],
         )
         cursor_y -= 0.25 / fig_h
@@ -201,7 +217,7 @@ def add_figure_header(
             handles=list(legend_handles),
             loc="upper left",
             bbox_to_anchor=(left - 0.004, cursor_y),
-            ncol=legend_ncol or len(legend_handles),
+            ncol=len(legend_handles),
             handlelength=1.25,
             handletextpad=0.5,
             columnspacing=1.4,
@@ -210,19 +226,19 @@ def add_figure_header(
         )
 
 
-def plot_survival_rate_ax(
+def _plot_survival_rate_ax(
     ax: Axes,
     dataset: pl.DataFrame,
     feature: str,
     *,
-    order: Sequence[Any] | None = None,
+    order: Sequence[Any],
     labels: Mapping[Any, str] | None = None,
-    title: str | None = None,
+    title: str,
     show_ylabel: bool = True,
 ) -> float:
-    """Plot survival rate with capless 95% bootstrap CI whiskers and sample counts."""
+    """Plot survival rate bars with 95% bootstrap CI error bars and sample counts."""
     valid = dataset.select(feature, "Survived").drop_nulls()
-    cats = list(order) if order is not None else sorted(valid[feature].unique().to_list())
+    cats = list(order)
     stats = valid.group_by(feature).agg(
         pl.col("Survived").mean().alias("mean"),
         pl.len().alias("count"),
@@ -270,7 +286,7 @@ def plot_survival_rate_ax(
     ax.axhline(
         baseline,
         color=COLORS["muted"],
-        linestyle=(0, (4, 3)),
+        linestyle=DASHED_RULE,
         linewidth=1.0,
         alpha=0.85,
         zorder=1,
@@ -278,8 +294,7 @@ def plot_survival_rate_ax(
 
     for idx, cat in enumerate(cats):
         rate = means_map.get(cat, 0.0)
-        top = max(rate, ci_tops.get(idx, rate))
-        label_y = min(top + 0.025, 1.07)
+        label_y = min(max(rate, ci_tops.get(idx, rate)) + 0.025, 1.07)
         if baseline - 0.07 < label_y < baseline + 0.02:
             label_y = baseline + 0.028
         ax.text(
@@ -304,23 +319,23 @@ def plot_survival_rate_ax(
     ax.yaxis.set_major_formatter(PercentFormatter(xmax=1))
     ax.set_xlabel("")
     ax.set_ylabel("Survival rate (95% CI)" if show_ylabel else "")
-    ax.set_title(title or feature, loc="left", pad=9, color=COLORS["slate"])
-    style_ax(ax, grid_axis="y", hide_left=True)
+    ax.set_title(title, loc="left", pad=9, color=COLORS["slate"])
+    _style_ax(ax, grid_axis="y", hide_left=True)
     return baseline
 
 
 def plot_missingness_comparison(train_df: pl.DataFrame, test_df: pl.DataFrame) -> None:
     """Plot side-by-side missingness bars for features with nulls in Train or Test."""
     feature_cols = [c for c in test_df.columns if c != "PassengerId"]
-    missing_summary = pl.DataFrame(
-        {
-            "Feature": feature_cols,
-            "Train Nulls": [int(train_df[c].null_count()) for c in feature_cols],
-            "Test Nulls": [int(test_df[c].null_count()) for c in feature_cols],
-        }
-    )
     incomplete_rows = (
-        missing_summary.filter((pl.col("Train Nulls") > 0) | (pl.col("Test Nulls") > 0))
+        pl.DataFrame(
+            {
+                "Feature": feature_cols,
+                "Train Nulls": [int(train_df[c].null_count()) for c in feature_cols],
+                "Test Nulls": [int(test_df[c].null_count()) for c in feature_cols],
+            }
+        )
+        .filter((pl.col("Train Nulls") > 0) | (pl.col("Test Nulls") > 0))
         .with_columns(
             (pl.col("Train Nulls") / len(train_df)).alias("train_rate"),
             (pl.col("Test Nulls") / len(test_df)).alias("test_rate"),
@@ -333,67 +348,37 @@ def plot_missingness_comparison(train_df: pl.DataFrame, test_df: pl.DataFrame) -
     fig, ax = plt.subplots(figsize=(10.5, 3.8), constrained_layout=True)
     y_pos = np.arange(len(incomplete_rows))
     bar_h = 0.30
-    feats = incomplete_rows["Feature"].to_list()
-    tr_rates = incomplete_rows["train_rate"].to_numpy()
-    te_rates = incomplete_rows["test_rate"].to_numpy()
-    tr_cnts = incomplete_rows["Train Nulls"].to_list()
-    te_cnts = incomplete_rows["Test Nulls"].to_list()
+    shift = bar_h / 2 + 0.02
 
-    ax.barh(y_pos - bar_h / 2 - 0.02, np.ones_like(tr_rates), height=bar_h, color=COLORS["track"])
-    ax.barh(y_pos + bar_h / 2 + 0.02, np.ones_like(te_rates), height=bar_h, color=COLORS["track"])
-    ax.barh(
-        y_pos - bar_h / 2 - 0.02,
-        tr_rates,
-        height=bar_h,
-        color=COLORS["train"],
-        linewidth=0,
-        zorder=3,
-    )
-    ax.barh(
-        y_pos + bar_h / 2 + 0.02,
-        te_rates,
-        height=bar_h,
-        color=COLORS["test"],
-        linewidth=0,
-        zorder=3,
-    )
-
-    for idx, (tr_r, te_r, tr_c, te_c) in enumerate(
-        zip(tr_rates, te_rates, tr_cnts, te_cnts, strict=True)
-    ):
-        tr_txt = f"{tr_r:.1%}  ({tr_c:,})" if tr_c > 0 else "0%"
-        te_txt = f"{te_r:.1%}  ({te_c:,})" if te_c > 0 else "0%"
-        ax.text(
-            tr_r + 0.014,
-            idx - bar_h / 2 - 0.02,
-            tr_txt,
-            ha="left",
-            va="center",
-            fontsize=8.5,
-            fontweight="semibold" if tr_c > 0 else "normal",
-            color=COLORS["train"] if tr_c > 0 else COLORS["muted"],
-        )
-        ax.text(
-            te_r + 0.014,
-            idx + bar_h / 2 + 0.02,
-            te_txt,
-            ha="left",
-            va="center",
-            fontsize=8.5,
-            fontweight="semibold" if te_c > 0 else "normal",
-            color=COLORS["test"] if te_c > 0 else COLORS["muted"],
-        )
+    split_bars = [
+        (-shift, incomplete_rows["train_rate"].to_numpy(), incomplete_rows["Train Nulls"].to_list(), COLORS["train"]),
+        (shift, incomplete_rows["test_rate"].to_numpy(), incomplete_rows["Test Nulls"].to_list(), COLORS["test"]),
+    ]
+    for offset, rates, counts, color in split_bars:
+        ax.barh(y_pos + offset, np.ones_like(rates), height=bar_h, color=COLORS["track"])
+        ax.barh(y_pos + offset, rates, height=bar_h, color=color, linewidth=0, zorder=3)
+        for idx, (rate, count) in enumerate(zip(rates, counts, strict=True)):
+            ax.text(
+                rate + 0.014,
+                idx + offset,
+                f"{rate:.1%}  ({count:,})" if count > 0 else "0%",
+                ha="left",
+                va="center",
+                fontsize=8.5,
+                fontweight="semibold" if count > 0 else "normal",
+                color=color if count > 0 else COLORS["muted"],
+            )
 
     ax.set_yticks(y_pos)
-    ax.set_yticklabels(feats, fontweight="medium", color=COLORS["ink"])
+    ax.set_yticklabels(incomplete_rows["Feature"].to_list(), fontweight="medium", color=COLORS["ink"])
     ax.invert_yaxis()
     ax.set_xlim(0, 1.02)
     ax.set_xticks([0.0, 0.25, 0.50, 0.75, 1.0])
     ax.xaxis.set_major_formatter(PercentFormatter(xmax=1))
     ax.set_xlabel("Share of missing rows")
-    style_ax(ax, grid_axis="x", hide_bottom=True)
+    _style_ax(ax, grid_axis="x", hide_bottom=True)
 
-    add_figure_header(
+    _add_header(
         fig,
         "Missingness Profiles Match Closely Across Splits",
         (
@@ -410,16 +395,15 @@ def plot_missingness_comparison(train_df: pl.DataFrame, test_df: pl.DataFrame) -
 
 def plot_effect_size_comparison(assoc_df: pl.DataFrame, n_train: int, n_test: int) -> None:
     """Plot a grouped dumbbell comparison of Train vs. Test feature-feature effect sizes."""
-    eta_block = (
-        assoc_df.filter(pl.col("Metric") == "ANOVA eta^2")
-        .with_columns(pl.max_horizontal("Train", "Test").alias("_ord"))
-        .sort("_ord", descending=True)
-    )
-    v_block = (
-        assoc_df.filter(pl.col("Metric") == "Cramer's V")
-        .with_columns(pl.max_horizontal("Train", "Test").alias("_ord"))
-        .sort("_ord", descending=True)
-    )
+    def _sorted_block(metric: str) -> pl.DataFrame:
+        return (
+            assoc_df.filter(pl.col("Metric") == metric)
+            .with_columns(pl.max_horizontal("Train", "Test").alias("_ord"))
+            .sort("_ord", descending=True)
+        )
+
+    eta_block = _sorted_block("ANOVA eta^2")
+    v_block = _sorted_block("Cramer's V")
 
     fig, ax = plt.subplots(figsize=(10.5, 5.4), constrained_layout=True)
 
@@ -427,7 +411,6 @@ def plot_effect_size_comparison(assoc_df: pl.DataFrame, n_train: int, n_test: in
     y_labels: list[str] = []
     tr_pts: list[float] = []
     te_pts: list[float] = []
-    pt_ys: list[float] = []
 
     section_specs = [
         ("ANOVA η²  (Categorical → Continuous)", eta_block, 0.0),
@@ -447,46 +430,36 @@ def plot_effect_size_comparison(assoc_df: pl.DataFrame, n_train: int, n_test: in
         for offset, (pair_str, tr_v, te_v) in enumerate(
             block.select("Pair", "Train", "Test").iter_rows()
         ):
-            y = y_start + offset
-            y_ticks.append(y)
+            y_ticks.append(y_start + offset)
             y_labels.append(pair_str.replace("<->", "↔").replace("->", "→"))
-            pt_ys.append(y)
             tr_pts.append(float(tr_v))
             te_pts.append(float(te_v))
 
-    pt_y_arr = np.array(pt_ys)
+    y_arr = np.array(y_ticks)
     tr_arr = np.array(tr_pts)
     te_arr = np.array(te_pts)
 
-    ax.hlines(pt_y_arr, 0.0, 0.42, color=COLORS["grid"], linewidth=0.75, zorder=1)
+    ax.hlines(y_arr, 0.0, 0.42, color=COLORS["grid"], linewidth=0.75, zorder=1)
     ax.hlines(
-        pt_y_arr,
+        y_arr,
         np.minimum(tr_arr, te_arr),
         np.maximum(tr_arr, te_arr),
         color=COLORS["spine"],
         linewidth=2.6,
         zorder=2,
     )
-    ax.scatter(
-        tr_arr,
-        pt_y_arr,
-        color=COLORS["train"],
-        s=78,
-        edgecolors=COLORS["canvas"],
-        linewidths=1.3,
-        zorder=4,
-    )
-    ax.scatter(
-        te_arr,
-        pt_y_arr,
-        color=COLORS["test"],
-        s=78,
-        edgecolors=COLORS["canvas"],
-        linewidths=1.3,
-        zorder=4,
-    )
+    for vals, color in ((tr_arr, COLORS["train"]), (te_arr, COLORS["test"])):
+        ax.scatter(
+            vals,
+            y_arr,
+            color=color,
+            s=78,
+            edgecolors=COLORS["canvas"],
+            linewidths=1.3,
+            zorder=4,
+        )
 
-    for y, tr_v, te_v in zip(pt_ys, tr_pts, te_pts, strict=True):
+    for y, tr_v, te_v in zip(y_ticks, tr_pts, te_pts, strict=True):
         gap = abs(tr_v - te_v)
         if gap >= 0.045:
             ax.text(
@@ -504,9 +477,9 @@ def plot_effect_size_comparison(assoc_df: pl.DataFrame, n_train: int, n_test: in
     ax.set_ylim(max(y_ticks) + 0.7, -1.05)
     ax.set_xlim(-0.01, 0.435)
     ax.set_xlabel("Effect size  (0 = independent, 1 = perfect association)")
-    style_ax(ax, grid_axis="x", hide_left=True, hide_bottom=True)
+    _style_ax(ax, grid_axis="x", hide_left=True, hide_bottom=True)
 
-    add_figure_header(
+    _add_header(
         fig,
         "Feature-Feature Associations Hold Steady Across Splits",
         (
@@ -514,28 +487,8 @@ def plot_effect_size_comparison(assoc_df: pl.DataFrame, n_train: int, n_test: in
             "Strong Pclass → Fare link supports conditional imputation"
         ),
         legend_handles=[
-            Line2D(
-                [0],
-                [0],
-                marker="o",
-                linestyle="None",
-                markersize=7.2,
-                markerfacecolor=COLORS["train"],
-                markeredgecolor=COLORS["canvas"],
-                markeredgewidth=1.0,
-                label=f"Train (n = {n_train:,})",
-            ),
-            Line2D(
-                [0],
-                [0],
-                marker="o",
-                linestyle="None",
-                markersize=7.2,
-                markerfacecolor=COLORS["test"],
-                markeredgecolor=COLORS["canvas"],
-                markeredgewidth=1.0,
-                label=f"Test (n = {n_test:,})",
-            ),
+            _marker_handle(COLORS["train"], f"Train (n = {n_train:,})"),
+            _marker_handle(COLORS["test"], f"Test (n = {n_test:,})"),
         ],
     )
     plt.show()
@@ -553,14 +506,13 @@ def plot_numerical_correlations(train_df: pl.DataFrame, test_df: pl.DataFrame) -
 
     train_num_cols = ["Age", "Fare", "Parch", "SibSp", "Survived"]
     test_num_cols = ["Age", "Fare", "Parch", "SibSp"]
-    corr_train = pairwise_corr(train_df, train_num_cols)
-    corr_test = pairwise_corr(test_df, test_num_cols)
-
-    corr_train_lower = corr_train.drop("feature").to_numpy()[1:, :-1]
+    corr_train_lower = pairwise_corr(train_df, train_num_cols).drop("feature").to_numpy()[1:, :-1]
     mask_train = np.triu(np.ones_like(corr_train_lower, dtype=bool), k=1)
 
     corr_test_padded = np.full((4, 4), np.nan, dtype=float)
-    corr_test_padded[:3, :3] = corr_test.drop("feature").to_numpy()[1:, :-1]
+    corr_test_padded[:3, :3] = (
+        pairwise_corr(test_df, test_num_cols).drop("feature").to_numpy()[1:, :-1]
+    )
     mask_test_padded = np.ones((4, 4), dtype=bool)
     mask_test_padded[:3, :3] = np.triu(np.ones((3, 3), dtype=bool), k=1)
 
@@ -619,7 +571,7 @@ def plot_numerical_correlations(train_df: pl.DataFrame, test_df: pl.DataFrame) -
     for spine in cax.spines.values():
         spine.set_visible(False)
 
-    add_figure_header(
+    _add_header(
         fig,
         "Linear Correlations Across Raw Numerical Features",
         "Pairwise Pearson r (lower triangle) · Matched cell scales across Train and Test splits",
@@ -627,140 +579,99 @@ def plot_numerical_correlations(train_df: pl.DataFrame, test_df: pl.DataFrame) -
     plt.show()
 
 
-def plot_survival_distributions(
-    dataset: pl.DataFrame,
-    feature: str,
-    *,
-    xlabel: str | None = None,
-) -> None:
-    """Compare a continuous feature's normalized density by survival status on a single canvas."""
-    valid = dataset.select(feature, "Survived").drop_nulls()
-    perished_vals = valid.filter(pl.col("Survived") == 0)[feature].to_numpy()
-    survived_vals = valid.filter(pl.col("Survived") == 1)[feature].to_numpy()
+def plot_age_survival_distribution(dataset: pl.DataFrame) -> None:
+    """Compare Age kernel densities by survival outcome with child and young-adult callouts."""
+    valid = dataset.select("Age", "Survived").drop_nulls()
+    perished_vals = valid.filter(pl.col("Survived") == 0)["Age"].to_numpy()
+    survived_vals = valid.filter(pl.col("Survived") == 1)["Age"].to_numpy()
     med_perished = float(np.median(perished_vals))
     med_survived = float(np.median(survived_vals))
 
     fig, ax = plt.subplots(figsize=(10.6, 4.3), constrained_layout=True)
 
-    if feature == "Age":
-        ax.axvspan(0, 12, color=COLORS["survived_soft"], alpha=0.42, zorder=0)
-        ax.axvline(12, color=COLORS["survived"], linestyle=":", linewidth=1.0, alpha=0.75, zorder=2)
+    ax.axvspan(0, 12, color=COLORS["survived_soft"], alpha=0.42, zorder=0)
+    ax.axvline(12, color=COLORS["survived"], linestyle=":", linewidth=1.0, alpha=0.75, zorder=2)
 
-    sns.kdeplot(
-        perished_vals,
-        ax=ax,
-        color=COLORS["perished_dark"],
-        fill=True,
-        alpha=0.14,
-        linewidth=2.0,
-        bw_adjust=0.85,
-        clip=(0, None),
-        zorder=3,
-    )
-    sns.kdeplot(
-        survived_vals,
-        ax=ax,
-        color=COLORS["survived"],
-        fill=True,
-        alpha=0.18,
-        linewidth=2.2,
-        bw_adjust=0.85,
-        clip=(0, None),
-        zorder=4,
-    )
+    for vals, color, alpha, lw, zorder in (
+        (perished_vals, COLORS["perished_dark"], 0.14, 2.0, 3),
+        (survived_vals, COLORS["survived"], 0.18, 2.2, 4),
+    ):
+        sns.kdeplot(
+            vals,
+            ax=ax,
+            color=color,
+            fill=True,
+            alpha=alpha,
+            linewidth=lw,
+            bw_adjust=0.85,
+            clip=(0, None),
+            zorder=zorder,
+        )
 
     ax.axvline(
         med_survived,
         color=COLORS["muted"],
-        linestyle=(0, (4, 3)),
+        linestyle=DASHED_RULE,
         linewidth=1.0,
         alpha=0.85,
         zorder=2,
     )
 
-    ymax = ax.get_ylim()[1]
-    ax.set_ylim(0, ymax * 1.16)
-    top_y = ax.get_ylim()[1]
+    top_y = ax.get_ylim()[1] * 1.16
+    ax.set_ylim(0, top_y)
+    ax.set_xlim(0, 82)
 
-    if feature == "Age":
-        child_rate = float(
-            valid.filter(pl.col("Age") <= 12).select(pl.col("Survived").mean()).item()
-        )
-        ya_rate = float(
-            valid.filter((pl.col("Age") >= 19) & (pl.col("Age") <= 26))
-            .select(pl.col("Survived").mean())
-            .item()
-        )
-        ax.text(
-            6.0,
-            top_y * 0.94,
-            f"Children (≤12)\n{child_rate:.1%} survived",
-            ha="center",
-            va="top",
-            fontsize=8.4,
-            fontweight="semibold",
-            color=COLORS["survived"],
-        )
-        ax.text(
-            med_survived + 1.4,
-            top_y * 0.94,
-            f"Identical medians ({med_survived:.0f} yr)\n"
-            f"Young adults 19\u201326: {ya_rate:.1%} survived",
-            ha="left",
-            va="top",
-            fontsize=8.3,
-            color=COLORS["muted"],
-        )
-        ax.set_xlim(0, 82)
-    else:
-        ax.text(
-            med_survived,
-            top_y * 0.94,
-            f"  Medians: {med_perished:.1f} vs. {med_survived:.1f}",
-            ha="left",
-            va="top",
-            fontsize=8.4,
-            color=COLORS["muted"],
-        )
+    child_rate = float(valid.filter(pl.col("Age") <= 12).select(pl.col("Survived").mean()).item())
+    ya_rate = float(
+        valid.filter((pl.col("Age") >= 19) & (pl.col("Age") <= 26))
+        .select(pl.col("Survived").mean())
+        .item()
+    )
+    median_note = (
+        f"Identical medians ({med_survived:.0f} yr)"
+        if round(med_perished) == round(med_survived)
+        else f"Medians: {med_perished:.0f} vs. {med_survived:.0f} yr"
+    )
+    ax.text(
+        6.0,
+        top_y * 0.94,
+        f"Children (≤12)\n{child_rate:.1%} survived",
+        ha="center",
+        va="top",
+        fontsize=8.4,
+        fontweight="semibold",
+        color=COLORS["survived"],
+    )
+    ax.text(
+        med_survived + 1.4,
+        top_y * 0.94,
+        f"{median_note}\nYoung adults 19\u201326: {ya_rate:.1%} survived",
+        ha="left",
+        va="top",
+        fontsize=8.3,
+        color=COLORS["muted"],
+    )
 
-    ax.set_xlabel(f"{xlabel or feature} (years)" if feature == "Age" else (xlabel or feature))
+    ax.set_xlabel("Age (years)")
     ax.set_ylabel("Normalized density")
-    style_ax(ax, grid_axis="y", hide_left=True)
+    _style_ax(ax, grid_axis="y", hide_left=True)
 
-    handles = [
-        Line2D(
-            [0],
-            [0],
-            color=COLORS["survived"],
-            linewidth=2.2,
-            label=f"Survived (n = {len(survived_vals):,})",
-        ),
-        Line2D(
-            [0],
-            [0],
-            color=COLORS["perished_dark"],
-            linewidth=2.0,
-            label=f"Did not survive (n = {len(perished_vals):,})",
-        ),
-    ]
-    add_figure_header(
+    _add_header(
         fig,
-        f"{xlabel or feature} Alone Masks a Sharp Child-Survival Advantage"
-        if feature == "Age"
-        else f"{xlabel or feature} Density by Survival Status",
-        (
-            "Overlaid kernel densities by outcome · "
-            "Identical medians hide the ≤12 spike and 19\u201326 dip"
-        )
-        if feature == "Age"
-        else "Overlaid normalized kernel density estimates by survival outcome",
-        legend_handles=handles,
+        "Age Alone Masks a Sharp Child-Survival Advantage",
+        "Overlaid kernel densities by outcome · Identical medians hide the ≤12 spike and 19\u201326 dip",
+        legend_handles=[
+            _line_handle(COLORS["survived"], f"Survived (n = {len(survived_vals):,})", linewidth=2.2),
+            _line_handle(
+                COLORS["perished_dark"], f"Did not survive (n = {len(perished_vals):,})", linewidth=2.0
+            ),
+        ],
     )
     plt.show()
 
 
 def plot_fare_transformation(train_eda: pl.DataFrame) -> None:
-    """Compare raw group ticket fare against log1p(FarePerPerson) with dynamic skewness callouts."""
+    """Compare raw group ticket fare against log1p(FarePerPerson) with skewness callouts."""
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 4.2), constrained_layout=True)
     raw_fare = train_eda["Fare"]
     log_fpp = train_eda.select(pl.col("FarePerPerson").clip(lower_bound=0.0).log1p())[
@@ -770,15 +681,7 @@ def plot_fare_transformation(train_eda: pl.DataFrame) -> None:
     log_skew = float(log_fpp.skew(bias=False) or 0.0)
 
     fare_panels = [
-        (
-            ax1,
-            raw_fare,
-            raw_skew,
-            "Raw group ticket fare (£)",
-            "Before · Raw group fare",
-            COLORS["train"],
-            True,
-        ),
+        (ax1, raw_fare, raw_skew, "Raw group ticket fare (£)", "Before · Raw group fare", COLORS["train"], True),
         (
             ax2,
             log_fpp,
@@ -803,19 +706,14 @@ def plot_fare_transformation(train_eda: pl.DataFrame) -> None:
             line_kws={"linewidth": 2.1, "color": color},
         )
         med = float(np.median(vals.to_numpy()))
-        ax.axvline(med, color=color, linestyle=(0, (4, 3)), linewidth=1.2, alpha=0.9)
-        ymax = ax.get_ylim()[1]
-        ax.set_ylim(0, ymax * 1.12)
+        ax.axvline(med, color=color, linestyle=DASHED_RULE, linewidth=1.2, alpha=0.9)
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.12)
         x_span = ax.get_xlim()[1] - ax.get_xlim()[0]
-        med_label = (
-            f"Median £{med:.2f}\nSkewness = {skew:.2f}"
-            if is_gbp
-            else f"Median {med:.2f}\nSkewness = {skew:.2f}"
-        )
+        med_str = f"£{med:.2f}" if is_gbp else f"{med:.2f}"
         ax.text(
             med + 0.025 * x_span,
             ax.get_ylim()[1] * 0.93,
-            med_label,
+            f"Median {med_str}\nSkewness = {skew:.2f}",
             ha="left",
             va="top",
             fontsize=8.5,
@@ -827,9 +725,9 @@ def plot_fare_transformation(train_eda: pl.DataFrame) -> None:
         ax.set_xlabel(xlabel)
         ax.set_ylabel("Density" if is_gbp else "")
         ax.set_title(title, loc="left", color=COLORS["slate"])
-        style_ax(ax, grid_axis="y", hide_left=True)
+        _style_ax(ax, grid_axis="y", hide_left=True)
 
-    add_figure_header(
+    _add_header(
         fig,
         "Dividing by Ticket Group Size & Log-Scaling Removes Fare Skew",
         (
@@ -842,75 +740,52 @@ def plot_fare_transformation(train_eda: pl.DataFrame) -> None:
 
 def plot_survival_overview_grid(train_eda: pl.DataFrame) -> None:
     """Plot the 2x3 overview of survival rates across key categorical and domain signals."""
+    enriched = train_eda.with_columns(
+        pl.when(pl.col("Family_Size") == 1)
+        .then(pl.lit("Solo (1)"))
+        .when(pl.col("Family_Size") <= 4)
+        .then(pl.lit("Small (2\u20134)"))
+        .otherwise(pl.lit("Large (5+)"))
+        .alias("FamilyGroup")
+    )
+    panel_specs: list[tuple[str, Sequence[Any], Mapping[Any, str] | None, str]] = [
+        ("Sex", ["male", "female"], SEX_LABELS, "Sex"),
+        ("Pclass", [1, 2, 3], PCLASS_LABELS, "Passenger Class"),
+        ("Embarked", ["S", "C", "Q"], EMBARKED_LABELS, "Port of Embarkation"),
+        ("HasCabin", [0, 1], {0: "No Cabin", 1: "Has Cabin"}, "Cabin Recorded"),
+        ("Title", ["Mr", "Rare", "Master", "Miss", "Mrs"], None, "Passenger Title"),
+        ("FamilyGroup", ["Solo (1)", "Small (2\u20134)", "Large (5+)"], None, "Family Size Bucket"),
+    ]
+
     fig, axes = plt.subplots(2, 3, figsize=(12.4, 8.0), sharey=True, constrained_layout=True)
+    baseline = 0.0
+    for idx, (ax, (feature, order, labels, title)) in enumerate(
+        zip(axes.flat, panel_specs, strict=True)
+    ):
+        rate = _plot_survival_rate_ax(
+            ax,
+            enriched,
+            feature,
+            order=order,
+            labels=labels,
+            title=title,
+            show_ylabel=(idx % 3 == 0),
+        )
+        if idx == 0:
+            baseline = rate
 
-    baseline = plot_survival_rate_ax(
-        axes[0, 0], train_eda, "Sex", order=["male", "female"], labels=SEX_LABELS, title="Sex"
-    )
-    plot_survival_rate_ax(
-        axes[0, 1],
-        train_eda,
-        "Pclass",
-        order=[1, 2, 3],
-        labels=PCLASS_LABELS,
-        title="Passenger Class",
-        show_ylabel=False,
-    )
-    plot_survival_rate_ax(
-        axes[0, 2],
-        train_eda,
-        "Embarked",
-        order=["S", "C", "Q"],
-        labels=EMBARKED_LABELS,
-        title="Port of Embarkation",
-        show_ylabel=False,
-    )
-    plot_survival_rate_ax(
-        axes[1, 0],
-        train_eda,
-        "HasCabin",
-        order=[0, 1],
-        labels={0: "No Cabin", 1: "Has Cabin"},
-        title="Cabin Recorded",
-    )
-    plot_survival_rate_ax(
-        axes[1, 1],
-        train_eda,
-        "Title",
-        order=["Mr", "Rare", "Master", "Miss", "Mrs"],
-        title="Passenger Title",
-        show_ylabel=False,
-    )
-    plot_survival_rate_ax(
-        axes[1, 2],
-        train_eda.with_columns(
-            pl.when(pl.col("Family_Size") == 1)
-            .then(pl.lit("Solo (1)"))
-            .when(pl.col("Family_Size") <= 4)
-            .then(pl.lit("Small (2\u20134)"))
-            .otherwise(pl.lit("Large (5+)"))
-            .alias("FamilyGroup")
-        ),
-        "FamilyGroup",
-        order=["Solo (1)", "Small (2\u20134)", "Large (5+)"],
-        title="Family Size Bucket",
-        show_ylabel=False,
-    )
-
-    add_figure_header(
+    _add_header(
         fig,
         "Survival Splits Sharply Along Sex, Class, Title, Cabin & Family Size",
-        "Observed survival rates with capless 95% bootstrap CI whiskers across key domain features",
+        "Observed survival rates with 95% bootstrap CI error bars across key domain features",
         legend_handles=[
             Patch(facecolor=COLORS["survived"], label="At or above avg"),
             Patch(facecolor=COLORS["perished"], label="Below avg"),
-            Line2D(
-                [0],
-                [0],
-                color=COLORS["muted"],
-                linestyle=(0, (4, 3)),
+            _line_handle(
+                COLORS["muted"],
+                f"Overall avg ({baseline:.1%})",
                 linewidth=1.1,
-                label=f"Overall avg ({baseline:.1%})",
+                linestyle=DASHED_RULE,
             ),
         ],
     )
@@ -944,15 +819,13 @@ def plot_sex_pclass_age_interaction(train_df: pl.DataFrame) -> None:
     fig, axes = plt.subplots(
         2, 3, figsize=(12.2, 6.9), sharex=True, sharey=True, constrained_layout=True
     )
-    engine_grid = fig.get_layout_engine()
-    if isinstance(engine_grid, ConstrainedLayoutEngine):
-        engine_grid.set(h_pad=0.14)
+    engine = fig.get_layout_engine()
+    if isinstance(engine, ConstrainedLayoutEngine):
+        engine.set(h_pad=0.14)
 
     x_idx = np.arange(len(age_band_order))
     for r_idx, (sex_val, sex_name) in enumerate([("male", "Male"), ("female", "Female")]):
-        for c_idx, (pc_val, pc_name) in enumerate(
-            [(1, "1st Class"), (2, "2nd Class"), (3, "3rd Class")]
-        ):
+        for c_idx, (pc_val, pc_name) in enumerate(PCLASS_LABELS.items()):
             ax = axes[r_idx, c_idx]
             perished = np.array(
                 [grid_counts.get((sex_val, pc_val, 0, b), 0) for b in age_band_order], dtype=int
@@ -983,7 +856,7 @@ def plot_sex_pclass_age_interaction(train_df: pl.DataFrame) -> None:
             ax.axhline(
                 train_surv_rate,
                 color=COLORS["muted"],
-                linestyle=(0, (4, 3)),
+                linestyle=DASHED_RULE,
                 linewidth=0.9,
                 alpha=0.75,
                 zorder=3,
@@ -993,37 +866,25 @@ def plot_sex_pclass_age_interaction(train_df: pl.DataFrame) -> None:
                 ax.text(
                     xi,
                     1.035,
-                    f"n={tot}" if tot > 0 else "n=0",
+                    f"n={tot}",
                     ha="center",
                     va="bottom",
                     fontsize=7.8,
                     color=COLORS["muted"] if tot > 0 else COLORS["spine"],
                 )
                 if tot > 0:
-                    if rate >= 0.24:
-                        ax.text(
-                            xi,
-                            rate - 0.06,
-                            f"{rate:.0%}",
-                            ha="center",
-                            va="top",
-                            fontsize=7.8,
-                            fontweight="semibold",
-                            color=COLORS["canvas"],
-                            zorder=4,
-                        )
-                    else:
-                        ax.text(
-                            xi,
-                            rate + 0.035,
-                            f"{rate:.0%}",
-                            ha="center",
-                            va="bottom",
-                            fontsize=7.8,
-                            fontweight="medium",
-                            color=COLORS["slate"],
-                            zorder=4,
-                        )
+                    inside = rate >= 0.24
+                    ax.text(
+                        xi,
+                        rate - 0.06 if inside else rate + 0.035,
+                        f"{rate:.0%}",
+                        ha="center",
+                        va="top" if inside else "bottom",
+                        fontsize=7.8,
+                        fontweight="semibold" if inside else "medium",
+                        color=COLORS["canvas"] if inside else COLORS["slate"],
+                        zorder=4,
+                    )
 
             ax.set_xticks(x_idx)
             ax.set_xticklabels(age_band_order)
@@ -1040,25 +901,20 @@ def plot_sex_pclass_age_interaction(train_df: pl.DataFrame) -> None:
                 ax.set_xlabel("Age group")
             if c_idx == 0:
                 ax.set_ylabel("Survival rate")
-            style_ax(ax, grid_axis="y", hide_left=True)
+            _style_ax(ax, grid_axis="y", hide_left=True)
 
-    add_figure_header(
+    _add_header(
         fig,
         "Survival Rates Across Sex, Passenger Class, and Age Group",
-        (
-            "Normalized survival share per subgroup (13\u201318 and 19\u201326 pooled into "
-            "13\u201326 for readability; subgroup n above each track)"
-        ),
+        "Normalized survival share per subgroup (subgroup n shown above each bar)",
         legend_handles=[
             Patch(facecolor=COLORS["survived"], label=SURVIVAL_LABELS[1]),
             Patch(facecolor=COLORS["track"], label=SURVIVAL_LABELS[0]),
-            Line2D(
-                [0],
-                [0],
-                color=COLORS["muted"],
-                linestyle=(0, (4, 3)),
+            _line_handle(
+                COLORS["muted"],
+                f"Overall avg ({train_surv_rate:.1%})",
                 linewidth=1.0,
-                label=f"Overall avg ({train_surv_rate:.1%})",
+                linestyle=DASHED_RULE,
             ),
         ],
     )
@@ -1080,8 +936,7 @@ def plot_baseline_cv_comparison(
     display_names = [f"{n}  ({model_families.get(n, '')})" for n in names]
 
     x_data_min, x_data_max = 0.785, 0.868
-    col_rskf_x = 0.880
-    col_sgkf_x = 0.898
+    col_rskf_x, col_sgkf_x = 0.880, 0.898
 
     ax.hlines(y_pos, x_data_min, x_data_max, color=COLORS["grid"], linewidth=0.85, zorder=1)
     ax.hlines(
@@ -1102,7 +957,6 @@ def plot_baseline_cv_comparison(
         linewidth=1.8,
         zorder=3,
     )
-
     ax.scatter(
         rskf_acc,
         y_pos,
@@ -1124,26 +978,20 @@ def plot_baseline_cv_comparison(
     )
 
     ax.axvline(x_data_max + 0.002, color=COLORS["grid"], linewidth=0.9, zorder=1)
-    ax.text(
-        col_rskf_x,
-        -0.68,
-        "RSKF",
-        ha="center",
-        va="bottom",
-        fontsize=8.2,
-        fontweight="semibold",
-        color=COLORS["train"],
-    )
-    ax.text(
-        col_sgkf_x,
-        -0.68,
-        "SGKF",
-        ha="center",
-        va="bottom",
-        fontsize=8.2,
-        fontweight="semibold",
-        color=COLORS["survived"],
-    )
+    for col_x, label, color in (
+        (col_rskf_x, "RSKF", COLORS["train"]),
+        (col_sgkf_x, "SGKF", COLORS["survived"]),
+    ):
+        ax.text(
+            col_x,
+            -0.68,
+            label,
+            ha="center",
+            va="bottom",
+            fontsize=8.2,
+            fontweight="semibold",
+            color=color,
+        )
 
     for idx, (r_val, g_val) in enumerate(zip(rskf_acc, sgkf_acc, strict=True)):
         ax.text(
@@ -1176,37 +1024,22 @@ def plot_baseline_cv_comparison(
         "Cross-validation accuracy",
         x=(0.5 * (x_data_min + x_data_max) - x_data_min) / (0.908 - x_data_min),
     )
-    style_ax(ax, grid_axis="x", hide_left=True, hide_bottom=True)
+    _style_ax(ax, grid_axis="x", hide_left=True, hide_bottom=True)
 
-    add_figure_header(
+    _add_header(
         fig,
         "Linear & Kernel Models Match Gradient Boosted Trees",
         (
             "Inductive CV accuracy across 4 model families · "
-            "Shaded pills show ±1 SD across 5\u00d710 RSKF folds"
+            "Shaded bands show ±1 SD across 5\u00d710 RSKF folds"
         ),
         legend_handles=[
-            Line2D(
-                [0],
-                [0],
-                marker="o",
-                linestyle="None",
-                markersize=7.2,
-                markerfacecolor=COLORS["train"],
-                markeredgecolor=COLORS["canvas"],
-                markeredgewidth=1.0,
-                label="RepeatedStratifiedKFold (5\u00d710, ±1 SD)",
-            ),
-            Line2D(
-                [0],
-                [0],
+            _marker_handle(COLORS["train"], "RepeatedStratifiedKFold (5\u00d710, ±1 SD)"),
+            _marker_handle(
+                COLORS["survived"],
+                "StratifiedGroupKFold (Ticket-grouped)",
                 marker="D",
-                linestyle="None",
-                markersize=6.2,
-                markerfacecolor=COLORS["survived"],
-                markeredgecolor=COLORS["canvas"],
-                markeredgewidth=1.0,
-                label="StratifiedGroupKFold (Ticket-grouped)",
+                size=6.2,
             ),
         ],
     )
@@ -1216,10 +1049,13 @@ def plot_baseline_cv_comparison(
 def plot_ablation_progression(
     ablation_df: pl.DataFrame,
     model_names: Sequence[str],
+    *,
+    selected_idx: int = 3,
 ) -> None:
-    """Plot ablation progression with direct de-overlapped end-of-line model labels."""
+    """Plot feature-ablation progression with de-overlapped end-of-line model labels."""
     fig, ax = plt.subplots(figsize=(10.8, 4.9), constrained_layout=True)
     x_steps = np.arange(len(ablation_df), dtype=float)
+    last_x = float(x_steps[-1])
     step_tick_labels = [
         "1. Raw\nclean",
         "2. + Title &\nFamily",
@@ -1228,7 +1064,7 @@ def plot_ablation_progression(
         "5. + Sparse Deck\n& TicketPrefix",
     ]
 
-    ax.axvspan(2.68, 3.32, color=COLORS["survived_soft"], alpha=0.35, zorder=0)
+    ax.axvspan(selected_idx - 0.32, selected_idx + 0.32, color=COLORS["survived_soft"], alpha=0.35, zorder=0)
 
     end_points: list[tuple[float, str, str]] = []
     for m_name in model_names:
@@ -1248,6 +1084,7 @@ def plot_ablation_progression(
         end_points.append((float(vals[-1]), m_name, color))
 
     end_points.sort(key=lambda item: item[0])
+    top_model = end_points[-1][1]
     min_sep = 0.0026
     adjusted_ys = [pt[0] for pt in end_points]
     for i in range(1, len(adjusted_ys)):
@@ -1257,20 +1094,20 @@ def plot_ablation_progression(
     for (y_end, m_name, color), y_adj in zip(end_points, adjusted_ys, strict=True):
         if abs(y_adj - y_end) > 0.0005:
             ax.plot(
-                [4.06, 4.16],
+                [last_x + 0.06, last_x + 0.16],
                 [y_end, y_adj],
                 color=COLORS["spine"],
                 linewidth=0.8,
                 zorder=2,
             )
         ax.text(
-            4.19,
+            last_x + 0.19,
             y_adj,
             f"{m_name}  ({y_end:.1%})",
             ha="left",
             va="center",
             fontsize=8.5,
-            fontweight="semibold" if m_name == "XGBoost" else "medium",
+            fontweight="semibold" if m_name == top_model else "medium",
             color=color,
         )
 
@@ -1278,7 +1115,7 @@ def plot_ablation_progression(
     y_top = max(ymax, max(adjusted_ys)) + 0.0052
     ax.set_ylim(ymin - 0.002, y_top)
     ax.text(
-        3.0,
+        float(selected_idx),
         y_top - 0.0008,
         "Selected",
         ha="center",
@@ -1288,33 +1125,32 @@ def plot_ablation_progression(
         color=COLORS["survived"],
     )
 
-    ax.set_xlim(-0.22, 5.45)
+    ax.set_xlim(-0.22, last_x + 1.45)
     ax.set_xticks(x_steps)
-    ax.set_xticklabels(step_tick_labels)
+    ax.set_xticklabels(step_tick_labels[: len(x_steps)])
     ax.yaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=1))
     ax.set_ylabel("Mean 5\u00d710 RSKF accuracy")
-    style_ax(ax, grid_axis="y", hide_left=True)
+    _style_ax(ax, grid_axis="y", hide_left=True)
 
-    add_figure_header(
+    _add_header(
         fig,
         "Compact Domain Features Lift Every Model Family",
         (
             "Leakage-free 5\u00d710 RSKF accuracy across ablation blocks · "
-            "Sparse Deck/TicketPrefix dummies hurt generalization"
+            "Sparse Deck/TicketPrefix dummies hurt mean accuracy"
         ),
     )
     plt.show()
 
 
 def plot_permutation_importance(perm_df: pl.DataFrame) -> None:
-    """Plot OOF permutation importance with ±1 SD pills across outer folds."""
+    """Plot OOF permutation importance with ±1 SD bands across outer folds."""
     fig, ax = plt.subplots(figsize=(10.6, 4.9), constrained_layout=True)
     y_pos = np.arange(len(perm_df), dtype=float)
     raw_names = perm_df["Raw Column"].to_list()
     drops = perm_df["Mean Acc Drop"].to_numpy()
     sds = perm_df["SD Across Folds"].to_numpy()
     is_driver = drops > 0.005
-    row_colors = [COLORS["train"] if flag else COLORS["perished"] for flag in is_driver]
 
     x_min = min(-0.015, float(np.min(drops - sds)) - 0.005)
     x_max = float(np.max(drops + sds)) + 0.022
@@ -1322,9 +1158,8 @@ def plot_permutation_importance(perm_df: pl.DataFrame) -> None:
     ax.hlines(y_pos, x_min, x_max, color=COLORS["grid"], linewidth=0.75, zorder=1)
     ax.axvline(0.0, color=COLORS["slate"], linewidth=0.9, alpha=0.7, zorder=2)
 
-    for idx, (drop, sd, color, driver) in enumerate(
-        zip(drops, sds, row_colors, is_driver, strict=True)
-    ):
+    for idx, (drop, sd, driver) in enumerate(zip(drops, sds, is_driver, strict=True)):
+        color = COLORS["train"] if driver else COLORS["perished"]
         ax.hlines(
             idx,
             drop - sd,
@@ -1345,9 +1180,8 @@ def plot_permutation_importance(perm_df: pl.DataFrame) -> None:
             linewidths=1.3,
             zorder=5,
         )
-        label_x = max(drop + sd, 0.0) + 0.0035
         ax.text(
-            label_x,
+            max(drop + sd, 0.0) + 0.0035,
             idx,
             f"{drop:+.1%}",
             ha="left",
@@ -1363,69 +1197,32 @@ def plot_permutation_importance(perm_df: pl.DataFrame) -> None:
     ax.set_xlim(x_min, x_max)
     ax.xaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=1))
     ax.set_xlabel("Mean out-of-fold accuracy drop when permuted")
-    style_ax(ax, grid_axis="x", hide_left=True, hide_bottom=True)
+    _style_ax(ax, grid_axis="x", hide_left=True, hide_bottom=True)
 
-    add_figure_header(
+    _add_header(
         fig,
         "Sex, Title, Class, Age & Family Drive Ensemble Accuracy",
         (
             "Out-of-fold permutation importance for the inductive Soft Voting ensemble · "
-            "Shaded pills = ±1 SD across 5 outer folds"
+            "Shaded bands = ±1 SD across 5 outer folds"
         ),
         legend_handles=[
-            Line2D(
-                [0],
-                [0],
-                marker="o",
-                linestyle="None",
-                markersize=7.0,
-                markerfacecolor=COLORS["train"],
-                markeredgecolor=COLORS["canvas"],
-                markeredgewidth=1.0,
-                label="Primary driver (> 0.5 pp drop)",
-            ),
-            Line2D(
-                [0],
-                [0],
-                marker="o",
-                linestyle="None",
-                markersize=7.0,
-                markerfacecolor=COLORS["perished"],
-                markeredgecolor=COLORS["canvas"],
-                markeredgewidth=1.0,
-                label="Marginal / redundant input",
-            ),
+            _marker_handle(COLORS["train"], "Primary driver (> 0.5 pp drop)", size=7.0),
+            _marker_handle(COLORS["perished"], "Marginal / redundant input", size=7.0),
         ],
     )
     plt.show()
 
 
-def plot_oof_diagnostics(
-    y_true: np.ndarray,
-    oof_prob: np.ndarray,
-    oof_pred: np.ndarray,
-) -> None:
-    """Plot 3-panel OOF diagnostics: Confusion Matrix, Calibration Curve, Threshold Sensitivity."""
+def _plot_confusion_panel(ax: Axes, y_true: np.ndarray, oof_pred: np.ndarray, acc: float) -> None:
     cm = confusion_matrix(y_true, oof_pred)
     cm_norm = cm / cm.sum(axis=1, keepdims=True)
-    prob_true, prob_pred = calibration_curve(y_true, oof_prob, n_bins=8, strategy="quantile")
-    brier_val = float(brier_score_loss(y_true, oof_prob))
-
-    thresholds = np.linspace(0.30, 0.70, 81)
-    thresh_accs = np.array([accuracy_score(y_true, (oof_prob >= t).astype(int)) for t in thresholds])
-    best_t_idx = int(np.argmax(thresh_accs))
-    best_t = float(thresholds[best_t_idx])
-    acc_at_half = float(accuracy_score(y_true, oof_pred))
-
-    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(13.6, 4.9), constrained_layout=True)
-
-    # Panel 1: Confusion Matrix
     annot_labels = np.array(
         [[f"{cm[i, j]}\n({cm_norm[i, j]:.1%})" for j in range(2)] for i in range(2)]
     )
     sns.heatmap(
         cm_norm,
-        ax=ax1,
+        ax=ax,
         annot=annot_labels,
         fmt="",
         cmap=CONFUSION_CMAP,
@@ -1437,13 +1234,20 @@ def plot_oof_diagnostics(
         linecolor=COLORS["canvas"],
         annot_kws={"size": 10.2, "weight": "semibold"},
     )
-    ax1.set_xticklabels(["Predicted\nPerished", "Predicted\nSurvived"])
-    ax1.set_yticklabels(["Actual\nPerished", "Actual\nSurvived"], rotation=0)
-    ax1.set_title(f"Confusion Matrix · Acc = {acc_at_half:.1%}", loc="left", color=COLORS["slate"])
+    ax.set_xticklabels(["Predicted\nPerished", "Predicted\nSurvived"])
+    ax.set_yticklabels(["Actual\nPerished", "Actual\nSurvived"], rotation=0)
+    ax.set_title(f"Confusion Matrix · Acc = {acc:.1%}", loc="left", color=COLORS["slate"])
 
-    # Panel 2: Calibration Curve + Prediction Density Strip
+
+def _plot_calibration_panel(
+    ax: Axes,
+    y_true: np.ndarray,
+    oof_prob: np.ndarray,
+    brier_val: float,
+) -> None:
+    prob_true, prob_pred = calibration_curve(y_true, oof_prob, n_bins=8, strategy="quantile")
     diag = np.linspace(0.0, 1.0, 50)
-    ax2.fill_between(
+    ax.fill_between(
         diag,
         np.clip(diag - 0.05, 0.0, 1.0),
         np.clip(diag + 0.05, 0.0, 1.0),
@@ -1451,17 +1255,10 @@ def plot_oof_diagnostics(
         alpha=0.9,
         zorder=0,
     )
-    ax2.plot(
-        [0, 1],
-        [0, 1],
-        linestyle=(0, (4, 3)),
-        color=COLORS["muted"],
-        linewidth=1.0,
-        zorder=1,
-    )
+    ax.plot([0, 1], [0, 1], linestyle=DASHED_RULE, color=COLORS["muted"], linewidth=1.0, zorder=1)
     hist_counts, hist_edges = np.histogram(oof_prob, bins=16, range=(0.0, 1.0))
     hist_heights = 0.14 * (hist_counts / max(int(hist_counts.max()), 1))
-    ax2.bar(
+    ax.bar(
         hist_edges[:-1],
         hist_heights,
         width=np.diff(hist_edges) * 0.86,
@@ -1471,7 +1268,7 @@ def plot_oof_diagnostics(
         linewidth=0,
         zorder=2,
     )
-    ax2.plot(
+    ax.plot(
         prob_pred,
         prob_true,
         marker="o",
@@ -1482,7 +1279,7 @@ def plot_oof_diagnostics(
         color=COLORS["train"],
         zorder=4,
     )
-    ax2.text(
+    ax.text(
         0.04,
         0.94,
         f"Soft Vote\nBrier = {brier_val:.3f}",
@@ -1492,7 +1289,7 @@ def plot_oof_diagnostics(
         fontweight="semibold",
         color=COLORS["train"],
     )
-    ax2.text(
+    ax.text(
         0.96,
         0.17,
         "Prediction density",
@@ -1501,41 +1298,41 @@ def plot_oof_diagnostics(
         fontsize=7.6,
         color=COLORS["muted"],
     )
-    ax2.set_xlim(0, 1)
-    ax2.set_ylim(0, 1)
-    ax2.set_box_aspect(1)
-    ax2.set_xlabel("Mean predicted survival prob.")
-    ax2.set_ylabel("Observed survival fraction")
-    ax2.set_title("Probability Calibration", loc="left", color=COLORS["slate"])
-    style_ax(ax2, grid_axis="both")
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.set_box_aspect(1)
+    ax.set_xlabel("Mean predicted survival prob.")
+    ax.set_ylabel("Observed survival fraction")
+    ax.set_title("Probability Calibration", loc="left", color=COLORS["slate"])
+    _style_ax(ax, grid_axis="both")
 
-    # Panel 3: Threshold Sensitivity
+
+def _plot_threshold_panel(
+    ax: Axes,
+    thresholds: np.ndarray,
+    thresh_accs: np.ndarray,
+    acc_at_half: float,
+    best_t: float,
+    best_acc: float,
+) -> None:
     y_floor = float(np.min(thresh_accs)) - 0.004
     y_ceil = float(np.max(thresh_accs)) + 0.0065
-    ax3.fill_between(
+    ax.fill_between(
         thresholds, y_floor, thresh_accs, color=COLORS["survived"], alpha=0.09, zorder=1
     )
-    ax3.plot(thresholds, thresh_accs, color=COLORS["survived"], linewidth=2.1, zorder=3)
-    ax3.axvline(0.5, color=COLORS["muted"], linestyle=(0, (4, 3)), linewidth=1.0, zorder=2)
-    ax3.scatter(
-        [0.5],
-        [acc_at_half],
-        color=COLORS["train"],
-        s=58,
-        edgecolors=COLORS["canvas"],
-        linewidths=1.2,
-        zorder=5,
-    )
-    ax3.scatter(
-        [best_t],
-        [thresh_accs[best_t_idx]],
-        color=COLORS["test"],
-        s=58,
-        edgecolors=COLORS["canvas"],
-        linewidths=1.2,
-        zorder=5,
-    )
-    ax3.text(
+    ax.plot(thresholds, thresh_accs, color=COLORS["survived"], linewidth=2.1, zorder=3)
+    ax.axvline(0.5, color=COLORS["muted"], linestyle=DASHED_RULE, linewidth=1.0, zorder=2)
+    for tx, ty, color in ((0.5, acc_at_half, COLORS["train"]), (best_t, best_acc, COLORS["test"])):
+        ax.scatter(
+            [tx],
+            [ty],
+            color=color,
+            s=58,
+            edgecolors=COLORS["canvas"],
+            linewidths=1.2,
+            zorder=5,
+        )
+    ax.text(
         0.488,
         y_floor + 0.0022,
         f"Default t = 0.50\n{acc_at_half:.1%} acc",
@@ -1545,32 +1342,47 @@ def plot_oof_diagnostics(
         fontweight="semibold",
         color=COLORS["train"],
     )
-    ax3.annotate(
-        f"Noisy edge peak\nt = {best_t:.2f} ({thresh_accs[best_t_idx]:.1%})",
-        xy=(best_t, float(thresh_accs[best_t_idx])),
+    ax.annotate(
+        f"Noisy edge peak\nt = {best_t:.2f} ({best_acc:.1%})",
+        xy=(best_t, best_acc),
         xytext=(0.652, y_ceil - 0.0014),
         ha="right",
         va="top",
         fontsize=8.1,
         fontweight="medium",
         color=COLORS["test"],
-        arrowprops={
-            "arrowstyle": "-",
-            "color": COLORS["test"],
-            "linewidth": 0.9,
-            "alpha": 0.8,
-        },
+        arrowprops={"arrowstyle": "-", "color": COLORS["test"], "linewidth": 0.9, "alpha": 0.8},
     )
-    ax3.set_ylim(y_floor, y_ceil)
-    ax3.set_xlim(0.29, 0.71)
-    ax3.set_box_aspect(1)
-    ax3.yaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=1))
-    ax3.set_xlabel("Decision threshold")
-    ax3.set_ylabel("OOF accuracy")
-    ax3.set_title("Threshold Sensitivity", loc="left", color=COLORS["slate"])
-    style_ax(ax3, grid_axis="both")
+    ax.set_ylim(y_floor, y_ceil)
+    ax.set_xlim(0.29, 0.71)
+    ax.set_box_aspect(1)
+    ax.yaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=1))
+    ax.set_xlabel("Decision threshold")
+    ax.set_ylabel("OOF accuracy")
+    ax.set_title("Threshold Sensitivity", loc="left", color=COLORS["slate"])
+    _style_ax(ax, grid_axis="both")
 
-    add_figure_header(
+
+def plot_oof_diagnostics(
+    y_true: np.ndarray,
+    oof_prob: np.ndarray,
+    oof_pred: np.ndarray,
+) -> None:
+    """Plot 3-panel OOF diagnostics: Confusion Matrix, Calibration Curve, Threshold Sensitivity."""
+    brier_val = float(brier_score_loss(y_true, oof_prob))
+    thresholds = np.linspace(0.30, 0.70, 81)
+    thresh_accs = np.array([accuracy_score(y_true, (oof_prob >= t).astype(int)) for t in thresholds])
+    best_idx = int(np.argmax(thresh_accs))
+    best_t = float(thresholds[best_idx])
+    best_acc = float(thresh_accs[best_idx])
+    acc_at_half = float(accuracy_score(y_true, oof_pred))
+
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(13.6, 4.9), constrained_layout=True)
+    _plot_confusion_panel(ax1, y_true, oof_pred, acc_at_half)
+    _plot_calibration_panel(ax2, y_true, oof_prob, brier_val)
+    _plot_threshold_panel(ax3, thresholds, thresh_accs, acc_at_half, best_t, best_acc)
+
+    _add_header(
         fig,
         "Out-of-Fold Diagnostics: Inductive Soft Voting Ensemble",
         (

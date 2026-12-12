@@ -35,13 +35,13 @@
 # * [**Step 3:** Performing exploratory data analysis (covariate shift, domain structure)](#step3)
 # * [**Step 4:** Building a leakage-free preprocessing & feature pipeline](#step4)
 # * [**Step 5:** Modeling, ablation, nested CV, ensembling & error analysis](#step5)
-# * [**Step 6:** Group-level domain signal, final verification & submission](#step6)
+# * [**Step 6:** Group-level survival signal, final verification & submission](#step6)
 # * [**Conclusions & Changelog**](#conclusions)
 #
-# > **Results at a Glance**
-# > * **Data & split overlap:** `891` labeled training passengers and `418` test passengers (`36.4%` of test rows share a `Ticket` with at least one training passenger).
-# > * **Strictly inductive nested 5x5 CV (27 engineered features, 7 models across 4 families):** `82.7%` Soft Voting accuracy (`0.867` AUC, `0.124` Brier), with compact domain features outperforming sparse `Deck`/`TicketPrefix` expansions across every model family.
-# > * **Group-aware nested 5x5 CV (+ fold-isolated Woman-Child-Group survival):** `84.9%` Soft Voting accuracy (`0.883` AUC, `0.114` Brier — tied for lowest Brier overall and highest AUC among ensembles), selected for final submission (`36.8%` predicted test survival vs. `38.4%` training survival).
+# > **Summary of results**
+# > * **Data & split overlap:** `891` training passengers and `418` test passengers (`36.4%` of test rows share a `Ticket` with at least one training passenger).
+# > * **Inductive nested 5x5 CV (27 engineered features, 7 models across 4 families):** `82.7%` Soft Voting accuracy (`0.867` AUC, `0.124` Brier), with compact domain features outperforming sparse `Deck`/`TicketPrefix` expansions on average (`83.1%` vs. `82.6%`).
+# > * **Group-aware nested 5x5 CV (+ out-of-fold Woman-Child-Group survival):** `84.9%` Soft Voting accuracy (`0.883` AUC, `0.114` Brier), selected for final submission (`36.8%` predicted test survival vs. `38.4%` training survival).
 
 # %% [markdown]
 # ## Step 1: Defining the problem <a id="step1"></a>
@@ -59,10 +59,10 @@
 # #### Dataset & Goal
 # We denote our training dataset by $(X, Y) \in \chi^m \times \{0, 1\}^m$ with $m = 891$ labeled passengers, where $y \mid x \sim \mathrm{Bernoulli}(\eta(x))$ and $\eta(x) = \mathrm{P}(y = 1 \mid x)$. We seek a classifier $h \colon \chi \to \{0, 1\}$ with low generalization risk $\mathcal{R}(h) = \mathrm{P}(h(x) \neq y)$.
 #
-# Because $m = 891$ is small, the pragmatic discipline here is threefold:
-# 1. **Zero validation leakage:** every learned statistic—imputation medians/modes, MICE age regression, category vocabularies, optional numeric scaling, and group survival statistics—is fitted strictly inside each cross-validation training fold via a scikit-learn `Pipeline`.
-# 2. **Unbiased model selection:** feature changes are tested by systematic ablation on repeated CV, and hyperparameter-tuned ensembles are evaluated with **nested cross-validation** rather than reusing the tuning split.
-# 3. **Evidence over intuition:** decisions are guided by effect sizes, out-of-fold (OOF) permutation importance, calibration/threshold diagnostics, and subgroup error analysis.
+# Because $m = 891$ is small, evaluation choices matter more than model complexity:
+# 1. **Leakage-free preprocessing:** every learned statistic (imputation medians/modes, MICE age regression, category vocabularies, numeric scaling, and group survival statistics) is fitted inside each CV training fold via a scikit-learn `Pipeline`.
+# 2. **Nested validation:** feature blocks are compared via repeated CV ablation, and tuned ensembles are evaluated with nested 5x5 cross-validation rather than reusing the tuning split.
+# 3. **Diagnostics:** modeling decisions are checked with effect sizes, out-of-fold (OOF) permutation importance, calibration curves, threshold curves, and subgroup error breakdowns.
 #
 # For theoretical background on binary classification, see [MIT 18.657: Mathematics of Machine Learning](https://ocw.mit.edu/courses/18-657-mathematics-of-machine-learning-fall-2015/pages/lecture-notes/).
 
@@ -106,7 +106,7 @@ else:
 # ## Step 3: Performing exploratory data analysis <a id="step3"></a>
 #
 # ### 3.1. Import libraries, display settings & visualization theme
-# **Data manipulation** is `polars`-based, **visualization** is `matplotlib`/`seaborn`-based, and **modeling** combines `scikit-learn` with `xgboost`, `lightgbm`, and `catboost`. Reusable editorial chart builders and statistical utilities live in [`titanic_helpers/`](./titanic_helpers/) so the notebook stays focused on analysis and modeling. Warnings remain enabled (no global suppression) so convergence or API issues surface immediately.
+# Data manipulation uses `polars`, plotting uses `matplotlib`/`seaborn` (with helpers in [`titanic_helpers/`](./titanic_helpers/)), and modeling combines `scikit-learn` with `xgboost`, `lightgbm`, and `catboost`.
 
 # %%
 import sys
@@ -146,10 +146,11 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.svm import SVC
 from titanic_helpers import (
-    apply_editorial_theme,
+    apply_theme,
     cramers_v,
     eta_squared,
     plot_ablation_progression,
+    plot_age_survival_distribution,
     plot_baseline_cv_comparison,
     plot_effect_size_comparison,
     plot_fare_transformation,
@@ -158,7 +159,6 @@ from titanic_helpers import (
     plot_oof_diagnostics,
     plot_permutation_importance,
     plot_sex_pclass_age_interaction,
-    plot_survival_distributions,
     plot_survival_overview_grid,
     summarize_dataset_schema,
 )
@@ -171,7 +171,7 @@ pl.Config.set_fmt_str_lengths(80)
 pl.Config.set_tbl_width_chars(140)
 pl.Config.set_tbl_hide_dataframe_shape(True)
 pl.Config.set_tbl_hide_column_data_types(True)
-apply_editorial_theme()
+apply_theme()
 
 print("Runtime & library versions:")
 print("-" * 28)
@@ -218,7 +218,6 @@ print(
 train_df.sample(10, seed=0)
 
 # %%
-# Compact side-by-side schema, missingness, cardinality & distribution summary
 summarize_dataset_schema(train_df, test_df)
 
 # %%
@@ -229,11 +228,9 @@ plot_missingness_comparison(train_df, test_df)
 
 # %% [markdown]
 # ### 3.3. Train vs. Test covariate shift: adversarial validation & effect sizes
-# On a small dataset ($N_{\text{train}} = 891$, $N_{\text{test}} = 418$), comparing splits with plug-in binned Jensen-Shannon divergence conflates bin count with shift (finite-sample JSD scales with $K / N$), and running 15+ separate $\chi^2$ $p$-value tests loses power on the smaller test split.
-#
-# Instead, we test covariate shift with two scale-invariant checks:
-# * **Adversarial validation:** train a cross-validated classifier to distinguish `train` from `test` rows (excluding `PassengerId`). ROC-AUC near `0.50` confirms the splits follow essentially the same feature distribution.
-# * **Marginal & association checks:** two-sample Kolmogorov-Smirnov (KS) tests for numerical features, plus side-by-side **effect sizes** (ANOVA $\eta^2$ for categorical-vs-continuous pairs, Cramér's $V$ for categorical pairs), which do not shrink mechanically with $N$.
+# To check whether train ($N = 891$) and test ($N = 418$) follow the same feature distribution, we run two scale-invariant checks:
+# * **Adversarial validation:** train a cross-validated classifier to distinguish `train` from `test` rows (excluding `PassengerId`). ROC-AUC near `0.50` indicates indistinguishable splits.
+# * **Marginal & association checks:** two-sample Kolmogorov-Smirnov (KS) tests for numerical features, plus side-by-side effect sizes (ANOVA $\eta^2$ for categorical-vs-continuous pairs and Cramér's $V$ for categorical pairs), which do not scale down with sample size.
 
 # %%
 # 1. Adversarial validation: can a model tell Train from Test?
@@ -322,7 +319,7 @@ assoc_df = pl.DataFrame(assoc_rows)
 plot_effect_size_comparison(assoc_df, len(train_df), len(test_df))
 
 # %% [markdown]
-# **Takeaway:** Adversarial validation ROC-AUC is `~0.54`, all marginal KS tests are non-significant ($p > 0.10$), and feature-feature effect sizes track closely across train and test (with `Pclass -> Fare` at $\eta^2 \approx 0.35\text{-}0.39$, which directly supports conditioning `Fare` imputation on `Pclass` rather than using the global median).
+# **Takeaway:** Adversarial validation ROC-AUC is `0.537 ± 0.018`, all marginal KS tests are non-significant ($p > 0.70$), and most feature-feature effect sizes match closely across splits (`Pclass -> Fare` sits at $\eta^2 \approx 0.35\text{-}0.39$, supporting conditional `Fare` imputation by `Pclass` over the global median).
 
 # %% [markdown]
 # ### 3.4. Domain structure & key survival patterns
@@ -336,22 +333,15 @@ plot_effect_size_comparison(assoc_df, len(train_df), len(test_df))
 plot_numerical_correlations(train_df, test_df)
 
 # %%
-# Age density by survival + clean age-band survival breakdown
-plot_survival_distributions(train_df, "Age")
+# Age density by survival + age-band survival breakdown
+plot_age_survival_distribution(train_df)
 
+age_band_enum = pl.Enum(
+    ["Child (<=12)", "Teen (13-18)", "Young adult (19-26)", "Adult (27-40)", "Older (41+)"]
+)
 age_bands = (
     train_df.filter(pl.col("Age").is_not_null())
     .with_columns(
-        pl.when(pl.col("Age") <= 12)
-        .then(pl.lit(1))
-        .when(pl.col("Age") <= 18)
-        .then(pl.lit(2))
-        .when(pl.col("Age") <= 26)
-        .then(pl.lit(3))
-        .when(pl.col("Age") <= 40)
-        .then(pl.lit(4))
-        .otherwise(pl.lit(5))
-        .alias("_order"),
         pl.when(pl.col("Age") <= 12)
         .then(pl.lit("Child (<=12)"))
         .when(pl.col("Age") <= 18)
@@ -361,9 +351,10 @@ age_bands = (
         .when(pl.col("Age") <= 40)
         .then(pl.lit("Adult (27-40)"))
         .otherwise(pl.lit("Older (41+)"))
-        .alias("AgeBand"),
+        .cast(age_band_enum)
+        .alias("AgeBand")
     )
-    .group_by("_order", "AgeBand")
+    .group_by("AgeBand")
     .agg(
         pl.len().alias("Count"),
         pl.col("Survived").mean().round(3).alias("Overall Survival"),
@@ -374,15 +365,14 @@ age_bands = (
         .round(3)
         .alias("Female Survival"),
     )
-    .sort("_order")
-    .drop("_order")
+    .sort("AgeBand")
 )
 age_bands
 
 # %% [markdown]
-# Notice how critical the age cutpoint is:
-# * **Children (`Age <= 12`)** survived at **58.0%** overall—and **boys (`<= 12`) survived at 56.8% vs. 17.3% for adult males** (more than 3x higher).
-# * **Young adults (`19-26`)** had the **lowest survival band (33.3%)**. Coarse quantile binning (`Age <= 26`) blends high-survival children with low-survival young adults and washes out the signal (`40.8%` for `<= 26` vs. `40.5%` for `> 26`). We therefore engineer an explicit `IsChild (Age <= 12)` indicator while retaining continuous imputed `Age` and an `AgeMissing` flag.
+# The age-band breakdown highlights two non-monotonic patterns hidden by identical medians:
+# * **Children (`Age <= 12`)** survived at **58.0%** overall, with **boys surviving at 56.8%** compared with **8.8%-22.0%** across older male bands.
+# * **Young adults (`19-26`)** had the lowest overall survival band (**33.3%**). Coarse quantile binning blends high-survival children with low-survival young adults, so we add an explicit `IsChild (Age <= 12)` indicator alongside continuous imputed `Age` and `AgeMissing`.
 
 # %%
 # Reusable deterministic row-level extractors shared between EDA and TitanicPreprocessor
@@ -450,15 +440,12 @@ train_eda = train_eda.with_columns(
     .alias("Title")
 )
 
-# Shared tickets show that Fare records the TOTAL group booking price across Train + Test
+# Shared tickets show that Fare records the total group booking price across Train + Test
+ticket_preview_cols = ["PassengerId", "Pclass", "Name", "Ticket", "Fare", "SibSp", "Parch"]
 pl.concat(
     [
-        train_df.select(
-            "PassengerId", "Pclass", "Name", "Ticket", "Fare", "SibSp", "Parch"
-        ).with_columns(pl.lit("train").alias("Split")),
-        test_df.select(
-            "PassengerId", "Pclass", "Name", "Ticket", "Fare", "SibSp", "Parch"
-        ).with_columns(pl.lit("test").alias("Split")),
+        train_df.select(ticket_preview_cols).with_columns(pl.lit("train").alias("Split")),
+        test_df.select(ticket_preview_cols).with_columns(pl.lit("test").alias("Split")),
     ]
 ).filter(pl.col("Ticket").is_in(["PC 17755", "19950"])).sort("Ticket", "PassengerId")
 
@@ -469,33 +456,32 @@ plot_fare_transformation(train_eda)
 plot_survival_overview_grid(train_eda)
 
 # %% [markdown]
-# Every panel points directly to a concrete feature choice:
+# Key feature signals from the overview:
 # * **`Sex` x `Pclass`** is the primary axis of separation.
-# * **`HasCabin`** captures a massive survival split (**66.7%** vs. **30.0%**) in a single binary bit, without needing 8 sparse `Deck_*` indicators.
-# * **`Title`** isolates boys (`Master`: **57.5%** vs. `Mr`: **15.7%**) and married vs. unmarried women even when `Age` is missing.
-# * **`FamilyGroup`** captures the non-monotonic inverted-U: small families (2-4) survived at **57.9%**, whereas solo travelers (**30.4%**) and large families of 5+ (**16.1%**) fared much worse.
+# * **`HasCabin`** captures a large survival split (**66.7%** vs. **30.0%**) in a single binary indicator, without 8 sparse `Deck_*` columns.
+# * **`Title`** separates boys (`Master`: **57.5%** vs. `Mr`: **15.7%**) and married vs. unmarried women even when `Age` is missing.
+# * **`FamilyGroup`** captures the inverted-U survival curve: small families (2-4) survived at **57.9%**, compared with solo travelers (**30.4%**) and large families of 5+ (**16.1%**).
 
 # %%
 plot_sex_pclass_age_interaction(train_df)
 
 # %% [markdown]
-# **3-way interaction takeaway:** Pooling `13-18` and `19-26` into `13-26` keeps per-panel headcounts legible and exposes the exact decision boundary:
-# * **Near-deterministic regimes:** 1st- and 2nd-class women survived at **85-100%** across adult and missing-age bands (96.8% and 92.1% overall; the sole 1st-class girl <=12 is `n=1`), and 1st/2nd-class boys (`<=12`) survived at **100%**, whereas 2nd- and 3rd-class adult men with known ages survived at **<=17%**.
-# * **High-uncertainty regimes:** **3rd-class women** (~50% survival) and **1st-class adult men** (~35% survival) account for most irreducible ambiguity—directly motivating the explicit `Pclass_Sex` interaction feature in Step 4 and the group-level survival deep-dive in Step 6.
+# **3-way interaction takeaway:**
+# * **High-certainty subgroups:** 1st- and 2nd-class women survived at **85-100%** across adult and missing-age bands (96.8% and 92.1% overall; the sole 1st-class girl <=12 is `n=1`), and 1st/2nd-class boys (`<=12`) survived at **100%**, whereas 2nd- and 3rd-class adult men with known ages survived at **<=17%**.
+# * **Ambiguous subgroups:** **3rd-class women** (~50% survival) and **1st-class adult men** (~35% survival) account for most of the uncertainty, motivating the `Pclass_Sex` interaction feature in Step 4 and the group-level survival feature in Step 6.
 
 # %% [markdown]
 # ## Step 4: Building a leakage-free preprocessing & feature pipeline <a id="step4"></a>
 #
-# ### 4.1. Why we keep all 891 passengers (no outlier pruning)
-# Pruning top-1% numerical outliers with `IsolationForest` on raw `Age`, `Fare`, `Parch`, and `SibSp` before CV is counterproductive on Titanic. Inspecting those extreme rows explains why:
-# * Three are the `Fare = 512.33` 1st-class survivors on ticket `PC 17755` (Cardeza/Ward/Lesurer); Mrs. Cardeza (`PassengerId = 1235`) is in `test.csv` on the **exact same ticket**.
-# * Four are the Fortune family on ticket `19950` (`Fare = 263.0`); two more Fortune relatives (`945`, `961`) are in `test.csv` on `19950`.
-# * The remaining passenger belongs to a large 3rd-class family (`Goodwin`), mirroring the `Sage` family in `test.csv`.
+# ### 4.1. Extreme fares and keeping all 891 rows
+# The largest `Fare` values in `train.csv` are valid shared-ticket bookings that also appear in `test.csv`:
+# * `Fare = 512.33` on ticket `PC 17755` covers three 1st-class training passengers plus Mrs. Cardeza (`PassengerId = 1235`) in `test.csv`.
+# * `Fare = 263.0` on ticket `19950` covers four Fortune family members in `train.csv` plus two relatives (`945`, `961`) in `test.csv`.
 #
-# Dropping valid tail passengers removes test-like regimes from training and artificially inflates CV scores by removing hard/extreme rows from validation folds. Using `FarePerPerson = Fare / TicketGroupSize` resolves the group-fare distortion naturally while keeping all 891 training passengers.
+# Dropping extreme-fare rows would discard test-like regimes and bias CV upward. Dividing `Fare` by `TicketGroupSize` resolves the group-booking skew while retaining all 891 training passengers.
 #
 # ### 4.2. Unsupervised passenger-manifest context (`TicketGroupSize`)
-# Like `SibSp` and `Parch` (which already count relatives who happen to fall in `test.csv`), `TicketGroupSize` counts how many passengers on the ship manifest share a `Ticket` string. This uses **zero survival labels**, though we note explicitly that counting tickets across `train + test` is a transductive manifest attribute (available because the full passenger manifest is known prior to departure).
+# Like `SibSp` and `Parch` (which already count relatives who happen to fall in `test.csv`), `TicketGroupSize` counts how many passengers on the ship manifest share a `Ticket` string. It uses no survival labels, though counting across `train + test` is transductive (available because the full passenger manifest is known prior to departure).
 
 # %%
 shared_tickets = set(train_df["Ticket"].to_list()) & set(test_df["Ticket"].to_list())
@@ -507,13 +493,13 @@ print(
 
 # %% [markdown]
 # ### 4.3. Encapsulating all learned transforms in `TitanicPreprocessor`
-# Every learned parameter is fitted strictly inside `fit()` on each CV training fold:
+# Every learned parameter is fitted inside `fit()` on each CV training fold:
 # 1. **Conditional `Fare` imputation:** `(Pclass, Embarked)` training median (falling back to `Pclass` median, then global median), so `PassengerId = 1044` (solo 3rd-class from `S`) receives `8.05` instead of the global `14.45`.
-# 2. **Per-person log fare:** `LogFarePerPerson = log1p(Fare / TicketGroupSize)` retained continuously (no redundant log-then-quantile-binning).
-# 3. **Readable `Title` categories:** rare titles (`count < 10` in the training fold) map to `"Rare"`; `OneHotEncoder(handle_unknown="ignore")` preserves readable column names (`Title_Master`, `Title_Miss`, ...) and avoids any train/test `drop_first` mismatch while maintaining symmetric L2 regularization across categories.
+# 2. **Per-person log fare:** `LogFarePerPerson = log1p(Fare / TicketGroupSize)`, kept continuous.
+# 3. **Readable `Title` categories:** rare titles (`count < 10` in the training fold) map to `"Rare"`; `OneHotEncoder(handle_unknown="ignore")` preserves readable column names (`Title_Master`, `Title_Miss`, ...) and symmetric L2 regularization across categories.
 # 4. **Fold-local MICE `Age` imputation + `AgeMissing` + `IsChild (Age <= 12)`:** `IterativeImputer` fits inside each fold on `Age`, `Pclass`, `Sex`, `LogFarePerPerson`, `Family_Size`, and `Title`, clipped to `[0.42, 80.0]`.
-# 5. **Targeted numeric scaling:** `scale_numeric=True` standardizes **only continuous/ordinal columns** for linear, SVM, and KNN pipelines—preventing rare one-hot indicators from exploding Euclidean distances in KNN—while tree models run unscaled (`scale_numeric=False`).
-# 6. **Optional fold-isolated Woman-Child-Group survival (`use_oof_group_survival`):** disabled throughout Step 5 (strictly inductive) and evaluated explicitly in Step 6 with leave-one-out calculation on training rows and fold-train-only lookup on validation/test rows.
+# 5. **Targeted numeric scaling:** `scale_numeric=True` standardizes only continuous/ordinal columns for linear, SVM, and KNN pipelines (preventing rare one-hot indicators from dominating Euclidean distances in KNN), while tree models run unscaled.
+# 6. **Optional out-of-fold Woman-Child-Group survival (`use_oof_group_survival`):** disabled throughout Step 5 and evaluated in Step 6 using leave-one-out calculation on training rows and training-fold-only lookup on validation/test rows.
 
 # %%
 # Declarative feature-set definitions used across Step 5 ablation and final modeling:
@@ -617,7 +603,7 @@ class TitanicPreprocessor(BaseEstimator, TransformerMixin):
             )
         ):
             sub_y, sub_n = (0, 0)
-            if pid in self.train_ids_:
+            if pid in self.train_y_map_:
                 yv, is_wcg = self.train_y_map_[pid]
                 if is_wcg:
                     sub_y, sub_n = yv, 1
@@ -660,6 +646,12 @@ class TitanicPreprocessor(BaseEstimator, TransformerMixin):
 
         return df.select(num_cols), df.select(bin_cols), df.select(cat_cols)
 
+    def _prepare_base(self, df: pl.DataFrame) -> pl.DataFrame:
+        df = self._impute_fare_and_embarked(df)
+        return df.with_columns(
+            (pl.col("Fare_clean") / pl.col("TicketGroupSize")).alias("FarePerPerson")
+        )
+
     def fit(self, X: pl.DataFrame, y: np.ndarray | pl.Series | None = None) -> TitanicPreprocessor:
         df = extract_passenger_attributes(X)
         self.embarked_mode_: str = str(df["Embarked"].drop_nulls().mode().item(0))
@@ -681,10 +673,7 @@ class TitanicPreprocessor(BaseEstimator, TransformerMixin):
             .iter_rows()
         }
 
-        df = self._impute_fare_and_embarked(df)
-        df = df.with_columns(
-            (pl.col("Fare_clean") / pl.col("TicketGroupSize")).alias("FarePerPerson")
-        )
+        df = self._prepare_base(df)
         title_counts = df["RawTitle"].value_counts().filter(pl.col("count") >= self.min_title_count)
         self.frequent_titles_: list[str] = sorted(title_counts["RawTitle"].to_list())
         df = self._map_title(df)
@@ -697,11 +686,9 @@ class TitanicPreprocessor(BaseEstimator, TransformerMixin):
 
         self.ticket_stats_: dict[str, tuple[int, int]] = {}
         self.surname_stats_: dict[str, tuple[int, int]] = {}
-        self.train_ids_: set[int] = set()
         self.train_y_map_: dict[int, tuple[int, bool]] = {}
         if self.use_oof_group_survival and y is not None:
             df_y = df.with_columns(pl.Series("_y", np.asarray(y, dtype=int)))
-            self.train_ids_ = set(df["PassengerId"].to_list())
             wcg = df_y.filter((pl.col("Sex_num") == 1) | (pl.col("Title") == "Master"))
             for tix, s, n in wcg.group_by("Ticket").agg(pl.col("_y").sum(), pl.len()).iter_rows():
                 self.ticket_stats_[str(tix)] = (int(s), int(n))
@@ -734,12 +721,7 @@ class TitanicPreprocessor(BaseEstimator, TransformerMixin):
         return self
 
     def transform(self, X: pl.DataFrame) -> np.ndarray:
-        df = extract_passenger_attributes(X)
-        df = self._impute_fare_and_embarked(df)
-        df = df.with_columns(
-            (pl.col("Fare_clean") / pl.col("TicketGroupSize")).alias("FarePerPerson")
-        )
-        df = self._map_title(df)
+        df = self._map_title(self._prepare_base(extract_passenger_attributes(X)))
         age_imp = np.clip(self.mice_.transform(self._mice_matrix(df))[:, 0], 0.42, 80.0)
         df = df.with_columns(pl.Series("Age_imp", age_imp))
 
@@ -775,13 +757,13 @@ print(f"  Binary  ({len(sample_prep.bin_cols_)}):  {', '.join(sample_prep.bin_co
 print(f"  One-Hot ({len(sample_prep.cat_names_)}): {', '.join(sample_prep.cat_names_)}")
 
 # %% [markdown]
-# ## Step 5: Modeling, ablation, nested CV & diagnostics (Strictly Inductive) <a id="step5"></a>
+# ## Step 5: Modeling, ablation, nested CV & diagnostics <a id="step5"></a>
 #
-# ### 5.1. Unified model registry & baseline CV across 4 diverse families
-# To avoid an ensemble of near-identical trees, we evaluate **7 models across 4 distinct families** from a single registry (`MODEL_SPECS`) that defines each model's baseline configuration, scaling policy, and small-data tuning grid:
+# ### 5.1. Baseline CV across 4 model families
+# To build a diverse ensemble rather than averaging near-identical trees, we evaluate **7 models across 4 families**:
 # * **Linear:** `Logistic Regression` (L2 regularized, numeric scaling)
 # * **Kernel:** `Calibrated SVC` (`CalibratedClassifierCV(SVC(kernel="rbf"), cv=5, ensemble=False)` with numeric scaling)
-# * **Distance:** `K-Nearest Neighbors` (scaling only continuous features so binary indicators don't explode distances)
+# * **Distance:** `K-Nearest Neighbors` (scaling only continuous features so binary indicators don't dominate distances)
 # * **Tree ensembles (unscaled):** `Random Forest`, `XGBoost`, `LightGBM`, `CatBoost`
 #
 # Every model is evaluated under two CV schemes:
@@ -791,7 +773,7 @@ print(f"  One-Hot ({len(sample_prep.cat_names_)}): {', '.join(sample_prep.cat_na
 # %%
 @dataclass(frozen=True)
 class ModelSpec:
-    """Single source of truth for a model's name, family, scaling policy, and tuning grid."""
+    """Model configuration, scaling policy, and hyperparameter tuning grid."""
 
     name: str
     slug: str
@@ -973,10 +955,10 @@ baseline_df
 plot_baseline_cv_comparison(baseline_df, MODEL_FAMILIES)
 
 # %% [markdown]
-# Adding `Logistic Regression` and `Calibrated SVC` pays off immediately: regularized linear and kernel models compete head-to-head with gradient boosted trees (~83% accuracy on both `RSKF` and `SGKF`), providing genuine architectural diversity for ensembling.
+# Regularized linear and kernel models match gradient boosted trees (~83% accuracy on both `RSKF` and `SGKF`), giving diverse base learners for ensembling.
 #
-# ### 5.2. Systematic feature ablation study
-# Instead of bundling multiple feature removals into an unverified leap, let's quantify each feature block on the exact same 5x10 `RepeatedStratifiedKFold` across 5 representative models (`Logistic Regression`, `Calibrated SVC`, `K-Nearest Neighbors`, `Random Forest`, `XGBoost`):
+# ### 5.2. Feature ablation study
+# To measure what each feature block contributes, we run the same 5x10 `RepeatedStratifiedKFold` across 5 representative models (`Logistic Regression`, `Calibrated SVC`, `K-Nearest Neighbors`, `Random Forest`, `XGBoost`):
 # 1. `raw_clean`: cleaned raw columns only (`Pclass`, `Sex`, `Age`, `LogFare`, `SibSp`, `Parch`, `Embarked`)
 # 2. `plus_title_family`: adds `Title`, `Family_Size`, `IsAlone`, `FamilyGroup`
 # 3. `plus_fare_ticket`: replaces raw `LogFare` with `LogFarePerPerson` + `TicketGroupSize`
@@ -1020,15 +1002,15 @@ ablation_df
 plot_ablation_progression(ablation_df, ablation_models)
 
 # %% [markdown]
-# The ablation confirms our design quantitatively:
-# * Adding `Title` + `FamilyGroup` lifts every model immediately (most dramatically `Logistic Regression`, +2.2 pp).
-# * Adding `FarePerPerson` + `TicketGroupSize` and `HasCabin` + `IsChild` + `Pclass_Sex` pushes `engineered` to the top mean accuracy across all 5 families.
-# * Adding sparse `Deck_*` + `TicketPrefix_*` drops mean accuracy—especially for `Logistic Regression` and `K-Nearest Neighbors`—confirming that compact domain indicators (`HasCabin`, `TicketGroupSize`) strictly dominate high-cardinality one-hot expansions on $N = 891$.
+# Ablation results:
+# * Adding `Title` + `FamilyGroup` lifts 4 of 5 models (Random Forest stays flat), with `Logistic Regression` jumping `+2.4 pp` (`80.3%` to `82.6%`).
+# * Adding `FarePerPerson` + `TicketGroupSize` and `HasCabin` + `IsChild` + `Pclass_Sex` pushes `engineered` to the top mean accuracy across the 5 models (`83.1%`).
+# * Adding sparse `Deck_*` + `TicketPrefix_*` drops mean accuracy (`-0.5 pp`), sharpest on `Logistic Regression` (`-1.0 pp`) and `K-Nearest Neighbors` (`-1.6 pp`), while `Calibrated SVC` and `Random Forest` tick up slightly (`+0.2-0.3 pp`). Compact indicators (`HasCabin`, `TicketGroupSize`) give the best overall balance on $N = 891$.
 #
 # ### 5.3. Nested cross-validation, hyperparameter tuning & ensembling
-# To obtain an **unbiased** estimate of tuned-model and ensemble performance, we run **true nested 5x5 cross-validation**:
+# To estimate tuned-model and ensemble performance without hyperparameter selection bias, we run nested 5x5 cross-validation:
 # * Inside each outer training fold, `GridSearchCV` (inner 5-fold CV, `scoring="accuracy"`, `n_jobs=-1`) tunes each of the 7 pipelines over the small-data grids in `MODEL_SPECS`.
-# * Tuned base pipelines, **Hard Voting**, **Soft Voting**, and **Stacking** (`StackingClassifier` with L2 `LogisticRegression` meta-learner) are evaluated strictly on the held-out outer fold.
+# * Tuned base pipelines, **Hard Voting**, **Soft Voting**, and **Stacking** (`StackingClassifier` with L2 `LogisticRegression` meta-learner) are evaluated on the held-out outer fold.
 
 # %%
 def run_nested_cv_evaluation(
@@ -1114,7 +1096,7 @@ inductive_summary, ind_oof_probs, ind_oof_preds, ind_fold_models = run_nested_cv
 inductive_summary
 
 # %% [markdown]
-# **Nested-CV takeaway:** Under unbiased outer folds, the top single models (`Random Forest` and `LightGBM`, `83.1%`) and `Soft Voting` (`82.7%`, within 3 passengers on $N = 891$) sit tightly clustered around ~83% accuracy. `Soft Voting` pairs strong ranking (`0.867` AUC) and probability calibration (`0.124` Brier) with lower variance across all 4 architectural families, making it the cleanest ensemble to diagnose in Step 5.4.
+# **Nested-CV takeaway:** On held-out outer folds, the top single models (`Random Forest` and `LightGBM`, `83.1%`) and `Soft Voting` (`82.7%`, within 3 passengers on $N = 891$) sit tightly clustered around ~83% accuracy. `Soft Voting` combines strong ranking (`0.867` AUC) and the lowest Brier score (`0.124`) across all 4 model families, so we inspect its errors in Step 5.4.
 #
 # ### 5.4. Out-of-fold interpretability & error analysis
 # Before adding any new signal, let's inspect **which raw columns drive the inductive Soft Voting ensemble** (via OOF permutation importance across outer validation folds), check **probability calibration and threshold sensitivity**, and locate **where errors concentrate**.
@@ -1158,12 +1140,11 @@ plot_oof_diagnostics(y_raw, soft_prob, soft_pred)
 error_df = train_df.with_columns(
     pl.Series("OOF_Prob", soft_prob),
     pl.Series("OOF_Pred", soft_pred),
-    (pl.Series("OOF_Pred", soft_pred) != pl.col("Survived")).cast(pl.Int64).alias("IsError"),
     pl.when(pl.col("Age").is_not_null() & (pl.col("Age") <= 12))
     .then(pl.lit("Child (<=12)"))
     .otherwise(pl.lit("Adult / Missing Age"))
     .alias("AgeBucket"),
-)
+).with_columns((pl.col("OOF_Pred") != pl.col("Survived")).cast(pl.Int64).alias("IsError"))
 subgroup_errors = (
     error_df.group_by("Sex", "Pclass", "AgeBucket")
     .agg(
@@ -1179,20 +1160,20 @@ subgroup_errors
 
 # %% [markdown]
 # **Error analysis takeaways:**
-# * `Sex`, `Name` (via `Title`), `Pclass`, `SibSp`, and `Age` drive the largest OOF accuracy drops when permuted, while `Soft Voting` achieves well-calibrated probabilities (`Brier = 0.124`). Notice that the threshold curve's noisy edge peak at `t = 0.69` illustrates why tuning a hard threshold directly on $N = 891$ OOF predictions risks overfitting; keeping `t = 0.50` preserves calibrated probabilities and matches the population survival rate.
-# * More than 60% of all remaining errors (96 of 154) concentrate in just **two high-uncertainty subgroups**: **3rd-class adult/missing-age women** (48 errors; true survival `50.4%`) and **1st-class adult/missing-age men** (48 errors; true survival `35.3%`). Individual features alone struggle to separate which 3rd-class mothers or 1st-class men survived—which motivates Step 6.
+# * `Sex`, `Name` (via `Title`), `Pclass`, `Age`, and `SibSp` drive the largest OOF accuracy drops when permuted, while `Soft Voting` produces well-calibrated probabilities (`Brier = 0.124`). The threshold curve's noisy edge peak at `t = 0.69` illustrates why tuning a hard cutoff on $N = 891$ OOF predictions risks overfitting; keeping `t = 0.50` preserves calibrated probabilities and matches the population survival rate.
+# * Over 60% of all remaining errors (96 of 154) fall in just **two subgroups**: **3rd-class adult/missing-age women** (48 errors; true survival `50.4%`) and **1st-class adult/missing-age men** (48 errors; true survival `35.3%`). Individual features alone do not separate which 3rd-class mothers or 1st-class men survived, motivating Step 6.
 
 # %% [markdown]
-# ## Step 6: Domain deep-dive — out-of-fold group survival (`WCG`) & submission <a id="step6"></a>
+# ## Step 6: Out-of-fold group survival (`WCG`) & submission <a id="step6"></a>
 #
 # ### 6.1. Adding leakage-free Woman-Child-Group survival (`WCG_Survival`)
-# Families and ticket-mates aboard the Titanic often reached lifeboats—or were trapped below deck—**together**. As seen in Step 4.2, **152 of 418 test passengers (36.4%)** share a `Ticket` with at least one labeled training passenger, closely matching the ticket overlap inside 5-fold stratified CV.
+# Families and ticket-mates aboard the Titanic often reached lifeboats (or were trapped below deck) together. As shown in Step 4.2, **152 of 418 test passengers (36.4%)** share a `Ticket` with at least one labeled training passenger, closely matching the ticket overlap inside 5-fold stratified CV.
 #
-# Inside `TitanicPreprocessor(use_oof_group_survival=True)`, we compute the empirical survival rate of other women and boys (`Sex == female` or `Title == Master`) sharing the same `Ticket` (falling back to `Surname`), **strictly inside each CV training fold**:
+# Inside `TitanicPreprocessor(use_oof_group_survival=True)`, we compute the empirical survival rate of other women and boys (`Sex == female` or `Title == Master`) sharing the same `Ticket` (falling back to `Surname`), strictly inside each CV training fold:
 # * On **training rows**, each passenger's own label is subtracted out (leave-one-out).
 # * On **validation and test rows**, only the current training fold's labels are consulted; passengers with no woman/child group-mate in the training fold receive a neutral `0.5`.
 #
-# To be fully transparent about the **inductive vs. shared-ticket trade-off**, we reuse the inductive scores from `baseline_df` and evaluate **Group-Aware (`engineered + OOF WCG`)** side by side on **both** `RepeatedStratifiedKFold` (matching Titanic's shared-ticket test split) and `StratifiedGroupKFold` (strict unseen-ticket generalization).
+# Below we compare the inductive pipeline against **Group-Aware (`engineered + OOF WCG`)** on both `RepeatedStratifiedKFold` (matching Titanic's shared-ticket test split) and `StratifiedGroupKFold` (unseen-ticket generalization).
 
 # %%
 ind_lookup = {
@@ -1229,12 +1210,12 @@ wcg_compare_df = pl.DataFrame(compare_rows).sort("Group-Aware RSKF", descending=
 wcg_compare_df
 
 # %% [markdown]
-# That comparison illustrates the exact pragmatic trade-off:
-# * On **Titanic's actual regime** (`RSKF`, where ~36% of validation rows share a ticket with training—just like `test.csv`), adding fold-isolated `WCG_Survival` lifts **every single model by +0.6 to +1.7 pp**.
-# * On **strictly unseen tickets** (`SGKF`, 0% ticket overlap), the purely inductive `engineered` pipeline remains the safer baseline because models cannot lean on ticket-mate survival.
+# Trade-off across evaluation regimes:
+# * On **Titanic's shared-ticket split** (`RSKF`, ~36% ticket overlap with training, matching `test.csv`), adding fold-isolated `WCG_Survival` lifts every model by **+0.6 to +1.7 pp**.
+# * On **strictly unseen tickets** (`SGKF`, 0% ticket overlap), the inductive `engineered` pipeline remains safer because models cannot rely on ticket-mate survival.
 #
 # ### 6.2. Final nested-CV verification & submission generation
-# Let's run unbiased nested 5x5 CV for the Group-Aware ensemble, compare both ensembles side by side, refit the final tuned Soft Voting ensemble on all 891 passengers, and write `../output/submission.csv`.
+# Next we run nested 5x5 CV for the Group-Aware ensemble, compare both ensembles side by side, refit the final tuned Soft Voting ensemble on all 891 passengers, and write `../output/submission.csv`.
 
 # %%
 wcg_summary, wcg_oof_probs, wcg_oof_preds, _ = run_nested_cv_evaluation(X_raw, y_raw, use_wcg=True)
@@ -1269,7 +1250,7 @@ ensemble_comparison = pl.DataFrame(
 ensemble_comparison
 
 # %% [markdown]
-# **Final model choice:** Adding fold-isolated `WCG_Survival` lifts every ensemble by **+2.1 to +2.8 pp** on nested CV. Although `Calibrated SVC` (`85.3%`) and `Hard Voting` (`85.2%`) edge `Soft Voting` (`84.9%`) by 3-4 passengers on discrete OOF accuracy, **Group-Aware Soft Voting** ties for the **lowest Brier score (`0.114`)** and **leads all ensembles on ROC-AUC (`0.883`)** while averaging calibrated probabilities across all 4 model families—reducing single-split variance on the 418-row test set.
+# **Final model choice:** Adding fold-isolated `WCG_Survival` lifts every ensemble by **+2.1 to +2.9 pp** on nested CV. Although `Calibrated SVC` (`85.3%`) and `Hard Voting` (`85.2%`) edge `Soft Voting` (`84.9%`) by 3-4 passengers on discrete OOF accuracy, **Group-Aware Soft Voting** ties for the lowest Brier score (`0.114`) and leads all ensembles on ROC-AUC (`0.883`) while averaging calibrated probabilities across all 4 model families, reducing single-split variance on the 418-row test set.
 
 # %%
 # Fit final tuned Group-Aware Soft Voting ensemble on all 891 labeled passengers
@@ -1315,19 +1296,16 @@ pl.DataFrame(tuned_rows).sort("5-Fold CV Acc", descending=True)
 # %% [markdown]
 # ## Conclusions & Changelog <a id="conclusions"></a>
 #
-# ### Key pragmatic takeaways
-# 1. **Pipeline discipline beats intuition:** moving all learned preprocessing inside scikit-learn `Pipeline`s and evaluating tuned ensembles with true nested CV eliminates both fold leakage and hyperparameter selection bias.
-# 2. **Domain structure outperforms sparse expansion:** replacing high-cardinality `Ticket_*` and `Deck_*` one-hot columns with `FarePerPerson`, `TicketGroupSize`, `HasCabin`, `IsChild (<=12)`, `FamilyGroup`, and readable `Title` indicators improves accuracy across linear, kernel, distance, and tree models alike.
-# 3. **Know your evaluation regime:** comparing `RepeatedStratifiedKFold` against `StratifiedGroupKFold` exposes the exact trade-off between strictly inductive generalization (~83% nested CV) and fold-isolated Woman-Child-Group survival (~85% nested CV on Titanic's 36.4% shared-ticket split).
+# ### Takeaways
+# 1. **Fold-isolated pipelines prevent optimistic CV:** keeping imputation, encoding, scaling, and group statistics inside scikit-learn `Pipeline`s and evaluating tuned ensembles with nested CV removes both fold leakage and hyperparameter selection bias.
+# 2. **Compact domain features beat sparse dummies:** `FarePerPerson`, `TicketGroupSize`, `HasCabin`, `IsChild (<=12)`, `FamilyGroup`, and grouped `Title` outperform high-cardinality `Deck_*` and `TicketPrefix_*` expansions on average across model families.
+# 3. **Match CV to the test split:** comparing `RepeatedStratifiedKFold` against `StratifiedGroupKFold` quantifies the difference between unseen-ticket generalization (~83% nested CV) and fold-isolated Woman-Child-Group survival (~85% nested CV on Titanic's 36.4% shared-ticket split).
 #
 # ### Changelog
-# * **v5:** Extracted ~1,550 lines of Matplotlib theme, figure builders, and stats helpers into [`titanic_helpers/`](./titanic_helpers/) to keep the notebook focused on analysis and modeling; unified all 7 models, scaling policies, and tuning grids into `MODEL_SPECS` with consistent human-readable names across tables and charts; made `FEATURE_SETS` declarative and reused `baseline_df` in Step 6.1; configured Polars HTML display without column/row clipping, replaced `describe()` dumps with a compact schema summary, added an upfront *Results at a Glance* box and missing section takeaways, and reframed diff-style prose as standalone design rationale.
-# * **v4:**
-#   * **Leakage-free pipeline:** Replaced pre-CV transforms, `IsolationForest` pruning, and `encode_dummies` with `TitanicPreprocessor` (`OneHotEncoder(handle_unknown="ignore")`, conditional `(Pclass, Embarked)` `Fare` imputation, `FarePerPerson`, `TicketGroupSize`, `HasCabin`, `IsChild (<=12)`, `AgeMissing`, `FamilyGroup`, targeted numeric scaling).
-#   * **Rigorous EDA & shift checks:** Replaced bin-biased JSD and unequal-$N$ $\chi^2$ cells with adversarial validation, KS tests, and scale-invariant effect sizes (ANOVA $\eta^2$, Cramér's $V$).
-#   * **Modeling & diagnostics:** Added `Logistic Regression` and `Calibrated SVC` alongside trees and KNN; adopted 5x10 `RepeatedStratifiedKFold`, `StratifiedGroupKFold`, systematic feature ablation, true nested 5x5 CV, `StackingClassifier`, OOF permutation importance, calibration/threshold/error diagnostics, and fold-isolated Woman-Child-Group survival; removed global warning suppression and fixed font warnings.
+# * **v5:** Extracted plotting and statistical helpers into [`titanic_helpers/`](./titanic_helpers/) and consolidated model/feature definitions.
+# * **v4:** Replaced pre-CV transforms with `TitanicPreprocessor`, added adversarial validation and effect-size checks, added linear/kernel models, ablation, nested 5x5 CV, OOF diagnostics, and fold-isolated Woman-Child-Group survival.
 # * **v3:** Migrated data manipulation and feature engineering from `pandas` to `polars`.
-# * **v2:** Modernized for Python 3.14; replaced sample-vector JSD with bootstrap histogram/PMF JSD; fixed 1-way ANOVA (`Continuous ~ C(Group)`) and $\chi^2$ categorical analysis; added `IterativeImputer` (MICE), `Pipeline(StandardScaler(), ...)`, and `StratifiedShuffleSplit`.
+# * **v2:** Modernized for Python 3.14; added `IterativeImputer` (MICE), `Pipeline` scaling, and `StratifiedShuffleSplit`.
 # * **v1:** Initial submission.
 #
 # *Comments and critical feedback are always welcome.*

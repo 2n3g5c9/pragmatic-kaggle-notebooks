@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -55,8 +56,30 @@ def eta_squared(dataset: pl.DataFrame, group_col: str, value_col: str) -> float:
     return ss_between / ss_total
 
 
+def _summarize_column(non_null: pl.Series) -> str:
+    if len(non_null) == 0:
+        return "all null"
+
+    if non_null.dtype.is_numeric():
+        med_val: Any = non_null.median()
+        lo_val: Any = non_null.min()
+        hi_val: Any = non_null.max()
+        med, lo, hi = float(med_val), float(lo_val), float(hi_val)
+        if non_null.dtype.is_integer():
+            return f"med {med:g}  [{lo:g}..{hi:g}]"
+        return f"med {med:.2f}  [{lo:.2f}..{hi:.2f}]"
+
+    top_val, top_count = non_null.value_counts(sort=True).row(0)
+    if int(top_count) == 1:
+        return "all unique"
+    label = str(top_val)
+    if len(label) > 22:
+        label = f"{label[:21]}…"
+    return f"top '{label}' ({int(top_count)})"
+
+
 def summarize_dataset_schema(train_df: pl.DataFrame, test_df: pl.DataFrame) -> pl.DataFrame:
-    """Build a compact Train-vs-Test schema and distribution profile table."""
+    """Build a side-by-side Train-vs-Test schema and distribution profile table."""
     n_train = len(train_df)
     n_test = len(test_df)
     rows: list[dict[str, str | int]] = []
@@ -73,26 +96,6 @@ def summarize_dataset_schema(train_df: pl.DataFrame, test_df: pl.DataFrame) -> p
             te_missing = "target"
 
         non_null = tr_series.drop_nulls()
-        if tr_series.dtype.is_numeric():
-            arr = non_null.to_numpy().astype(float)
-            med = float(np.median(arr))
-            lo = float(np.min(arr))
-            hi = float(np.max(arr))
-            if tr_series.dtype.is_integer():
-                summary = f"med {med:g}  [{lo:g}..{hi:g}]"
-            else:
-                summary = f"med {med:.2f}  [{lo:.2f}..{hi:.2f}]"
-        else:
-            top = non_null.value_counts(sort=True).row(0)
-            top_count = int(top[1])
-            if top_count == 1:
-                summary = "all unique"
-            else:
-                top_val = str(top[0])
-                if len(top_val) > 22:
-                    top_val = f"{top_val[:21]}…"
-                summary = f"top '{top_val}' ({top_count})"
-
         rows.append(
             {
                 "Column": col,
@@ -100,7 +103,7 @@ def summarize_dataset_schema(train_df: pl.DataFrame, test_df: pl.DataFrame) -> p
                 "Train Missing": tr_missing,
                 "Test Missing": te_missing,
                 "Unique (Train)": int(non_null.n_unique()),
-                "Train Summary": summary,
+                "Train Summary": _summarize_column(non_null),
             }
         )
 

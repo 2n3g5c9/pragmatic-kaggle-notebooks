@@ -1,8 +1,9 @@
-"""Reusable plotting and statistical helpers for the Titanic notebook."""
+"""Plotting and statistical helpers for the Titanic notebook."""
 
 from titanic_helpers.plotting import (
-    apply_editorial_theme,
+    apply_theme,
     plot_ablation_progression,
+    plot_age_survival_distribution,
     plot_baseline_cv_comparison,
     plot_effect_size_comparison,
     plot_fare_transformation,
@@ -11,7 +12,6 @@ from titanic_helpers.plotting import (
     plot_oof_diagnostics,
     plot_permutation_importance,
     plot_sex_pclass_age_interaction,
-    plot_survival_distributions,
     plot_survival_overview_grid,
 )
 from titanic_helpers.stats import (
@@ -22,11 +22,12 @@ from titanic_helpers.stats import (
 )
 
 __all__ = [
-    "apply_editorial_theme",
+    "apply_theme",
     "cramers_v",
     "eta_squared",
     "pairwise_corr",
     "plot_ablation_progression",
+    "plot_age_survival_distribution",
     "plot_baseline_cv_comparison",
     "plot_effect_size_comparison",
     "plot_fare_transformation",
@@ -35,7 +36,6 @@ __all__ = [
     "plot_oof_diagnostics",
     "plot_permutation_importance",
     "plot_sex_pclass_age_interaction",
-    "plot_survival_distributions",
     "plot_survival_overview_grid",
     "summarize_dataset_schema",
 ]
