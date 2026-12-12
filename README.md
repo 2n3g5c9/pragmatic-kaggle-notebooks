@@ -1,5 +1,9 @@
 <div align="center">
-  <img width="512" src="https://raw.githubusercontent.com/2n3g5c9/pragmatic-kaggle-notebooks/main/img/banner.png" alt="pragmatic-kaggle-notebooks">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./img/banner-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./img/banner-light.png">
+    <img width="544" src="./img/banner-light.png" alt="Kaggle Notebooks: From raw datasets to calibrated ML models">
+  </picture>
 </div>
 
 <p align="center">
@@ -15,11 +19,11 @@
 </p>
 
 <p align="center">
-    <img src="https://img.shields.io/github/languages/count/2n3g5c9/pragmatic-kaggle-notebooks.svg?style=flat" alt="languages-badge"/>
-    <img src="https://img.shields.io/github/license/2n3g5c9/pragmatic-kaggle-notebooks" alt="license-badge">
-    <img src="https://img.shields.io/github/repo-size/2n3g5c9/pragmatic-kaggle-notebooks" alt="repo-size-badge">
-    <img src="https://img.shields.io/github/last-commit/2n3g5c9/pragmatic-kaggle-notebooks" alt="last-commit-badge">
-    <img src="https://img.shields.io/github/issues-raw/2n3g5c9/pragmatic-kaggle-notebooks" alt="open-issues-badge">
+    <img src="https://img.shields.io/github/languages/count/2n3g5c9/kaggle-notebooks.svg?style=flat" alt="languages-badge"/>
+    <img src="https://img.shields.io/github/license/2n3g5c9/kaggle-notebooks" alt="license-badge">
+    <img src="https://img.shields.io/github/repo-size/2n3g5c9/kaggle-notebooks" alt="repo-size-badge">
+    <img src="https://img.shields.io/github/last-commit/2n3g5c9/kaggle-notebooks" alt="last-commit-badge">
+    <img src="https://img.shields.io/github/issues-raw/2n3g5c9/kaggle-notebooks" alt="open-issues-badge">
 </p>
 
 ## 🚀 Code quick access
@@ -39,8 +43,8 @@ Install **[uv](https://docs.astral.sh/uv/)** (Astral's Python and project manage
 Clone the repository, sync the environment, and install the [`prek`](https://prek.j178.dev/) Git hooks:
 
 ```bash
-git clone https://github.com/2n3g5c9/pragmatic-kaggle-notebooks
-cd pragmatic-kaggle-notebooks
+git clone https://github.com/2n3g5c9/kaggle-notebooks
+cd kaggle-notebooks
 uv sync --locked
 uv run prek install
 ```

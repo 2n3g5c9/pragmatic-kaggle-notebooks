@@ -1,7 +1,7 @@
 [project]
-name = "pragmatic-kaggle-notebooks"
+name = "kaggle-notebooks"
 version = "0.1.0"
-description = "Pragmatic, reproducible Kaggle machine learning notebooks."
+description = "Reproducible Kaggle machine learning notebooks."
 readme = "README.md"
 license = "MIT"
 # Pinned to Python 3.14 while CatBoost 1.2.x prebuilt binary wheels top out at cp314.
