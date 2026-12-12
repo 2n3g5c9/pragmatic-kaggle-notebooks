@@ -1,0 +1,56 @@
+name: Dependabot Auto-Merge
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    name: Enable auto-merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Enable squash auto-merge for Dependabot PR
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_AUTOMERGE_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_CUSTOM_TOKEN: ${{ secrets.DEPENDABOT_AUTOMERGE_TOKEN != '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          output=""
+          if output=$(gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL" 2>&1); then
+            echo "$output"
+            exit 0
+          fi
+
+          echo "$output" >&2
+
+          # GitHub's built-in GITHUB_TOKEN cannot carry the `workflows` scope, so GitHub
+          # refuses enabling auto-merge on PRs that modify `.github/workflows/`.
+          if [[ "$HAS_CUSTOM_TOKEN" != "true" ]] && grep -qiE "without ['\`]?workflows['\`]? permission" <<< "$output"; then
+            changed_files=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename')
+            if grep -q '^\.github/workflows/' <<< "$changed_files"; then
+              echo "::notice title=Manual merge required::GitHub's built-in GITHUB_TOKEN lacks the 'workflows' permission required to auto-merge changes under .github/workflows/. Merge this PR manually once CI is green, or configure a DEPENDABOT_AUTOMERGE_TOKEN secret with contents:write, pull-requests:write, and workflows:write."
+              exit 0
+            fi
+          fi
+
+          exit 1
