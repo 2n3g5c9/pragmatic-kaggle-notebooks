@@ -27,6 +27,19 @@ def _is_ignored(path: Path) -> bool:
     return any(part in IGNORED_DIRS for part in path.parts)
 
 
+def _run_module(
+    module: str,
+    *args: str,
+    check: bool = True,
+    capture_output: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        [sys.executable, "-m", module, *args],
+        check=check,
+        capture_output=capture_output,
+    )
+
+
 def _is_jupytext_py(path: Path) -> bool:
     """Return True if a .py file starts with a Jupytext YAML header."""
     try:
@@ -52,14 +65,11 @@ def discover_pairs(root: Path) -> list[tuple[Path, Path]]:
     stems: dict[Path, tuple[Path, Path]] = {}
 
     for nb_path in sorted(root.rglob("*.ipynb")):
-        if _is_ignored(nb_path):
-            continue
-        stems[nb_path.with_suffix("")] = (nb_path, nb_path.with_suffix(".py"))
+        if not _is_ignored(nb_path):
+            stems[nb_path.with_suffix("")] = (nb_path, nb_path.with_suffix(".py"))
 
     for py_path in sorted(root.rglob("*.py")):
-        if _is_ignored(py_path):
-            continue
-        if _is_jupytext_py(py_path):
+        if not _is_ignored(py_path) and _is_jupytext_py(py_path):
             stems.setdefault(py_path.with_suffix(""), (py_path.with_suffix(".ipynb"), py_path))
 
     return [stems[key] for key in sorted(stems)]
@@ -67,14 +77,6 @@ def discover_pairs(root: Path) -> list[tuple[Path, Path]]:
 
 def _normalize_nb(nb: Any) -> list[tuple[str, str]]:
     return [(cell.cell_type, cell.source.rstrip("\n")) for cell in nb.cells]
-
-
-def _normalize_cells(path: Path) -> list[tuple[str, str]]:
-    return _normalize_nb(jupytext.read(path))
-
-
-def _normalize_cells_text(text: str, fmt: str) -> list[tuple[str, str]]:
-    return _normalize_nb(jupytext.reads(text, fmt=fmt))
 
 
 def _diff_cells(
@@ -85,11 +87,10 @@ def _diff_cells(
 ) -> list[str]:
     issues: list[str] = []
     if len(nb_cells) != len(py_cells):
-        issues.append(
+        return [
             f"Cell count mismatch between {rel_nb} ({len(nb_cells)} cells) "
             f"and {rel_py} ({len(py_cells)} cells)"
-        )
-        return issues
+        ]
 
     for idx, ((nb_type, nb_src), (py_type, py_src)) in enumerate(
         zip(nb_cells, py_cells, strict=True)
@@ -123,7 +124,12 @@ def check_pair(nb_path: Path, py_path: Path, root: Path = REPO_ROOT) -> list[str
     if not py_path.exists():
         return [f"Missing paired Jupytext script: {rel_py} (for {rel_nb})"]
 
-    return _diff_cells(_normalize_cells(nb_path), _normalize_cells(py_path), rel_nb, rel_py)
+    return _diff_cells(
+        _normalize_nb(jupytext.read(nb_path)),
+        _normalize_nb(jupytext.read(py_path)),
+        rel_nb,
+        rel_py,
+    )
 
 
 def _git_lines(root: Path, args: list[str]) -> set[Path] | None:
@@ -156,25 +162,22 @@ def _git_show_index(root: Path, rel_path: Path) -> str | None:
 def _format_and_align(nb_path: Path, py_path: Path, root: Path = REPO_ROOT) -> bool:
     """Format .ipynb code cells with Ruff and refresh .py if cells changed."""
     changed = False
-    fmt_check = subprocess.run(
-        [sys.executable, "-m", "ruff", "format", "--check", str(nb_path)],
-        capture_output=True,
-        check=False,
-    )
-    if fmt_check.returncode != 0:
-        subprocess.run([sys.executable, "-m", "ruff", "format", str(nb_path)], check=True)
+    if (
+        _run_module(
+            "ruff", "format", "--check", str(nb_path), check=False, capture_output=True
+        ).returncode
+        != 0
+    ):
+        _run_module("ruff", "format", str(nb_path))
         changed = True
     if check_pair(nb_path, py_path, root=root):
-        subprocess.run(
-            [sys.executable, "-m", "jupytext", "--to", "py:percent", str(nb_path)],
-            check=True,
-        )
+        _run_module("jupytext", "--to", "py:percent", str(nb_path))
         changed = True
     return changed
 
 
 def _check_git_index(root: Path, pairs: list[tuple[Path, Path]]) -> int:
-    """Verify that paired files are both tracked in the Git index and match in the index."""
+    """Verify paired files are both tracked and matching in the Git index."""
     indexed = _git_lines(root, ["ls-files", "--cached"])
     if indexed is None:
         return 0
@@ -190,7 +193,7 @@ def _check_git_index(root: Path, pairs: list[tuple[Path, Path]]) -> int:
 
         if nb_in_idx != py_in_idx:
             missing = rel_py if nb_in_idx else rel_nb
-            messages.append(f"Companion file is not staged in the Git index: {missing}")
+            messages.append(f"Paired file is not staged in the Git index: {missing}")
             to_stage.append((rel_nb, rel_py))
             continue
 
@@ -199,8 +202,8 @@ def _check_git_index(root: Path, pairs: list[tuple[Path, Path]]) -> int:
             py_blob = _git_show_index(root, rel_py)
             if nb_blob is not None and py_blob is not None:
                 idx_issues = _diff_cells(
-                    _normalize_cells_text(nb_blob, "ipynb"),
-                    _normalize_cells_text(py_blob, "py:percent"),
+                    _normalize_nb(jupytext.reads(nb_blob, fmt="ipynb")),
+                    _normalize_nb(jupytext.reads(py_blob, fmt="py:percent")),
                     rel_nb,
                     rel_py,
                 )
@@ -224,6 +227,13 @@ def _check_git_index(root: Path, pairs: list[tuple[Path, Path]]) -> int:
     return 0
 
 
+def _collect_issues(pairs: list[tuple[Path, Path]], root: Path = REPO_ROOT) -> list[str]:
+    issues: list[str] = []
+    for nb_path, py_path in pairs:
+        issues.extend(check_pair(nb_path, py_path, root=root))
+    return issues
+
+
 def sync_pairs(
     pairs: list[tuple[Path, Path]],
     *,
@@ -242,42 +252,20 @@ def sync_pairs(
         updated = False
 
         if not py_path.exists():
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "jupytext",
-                    "--set-formats",
-                    "ipynb,py:percent",
-                    str(nb_path),
-                ],
-                check=True,
-            )
+            _run_module("jupytext", "--set-formats", "ipynb,py:percent", str(nb_path))
             updated = True
         elif not nb_path.exists():
-            subprocess.run(
-                [sys.executable, "-m", "jupytext", "--to", "ipynb", str(py_path)],
-                check=True,
-            )
+            _run_module("jupytext", "--to", "ipynb", str(py_path))
             updated = True
         elif check_pair(nb_path, py_path, root=root):
             if pre_commit and rel_py in staged and rel_nb not in staged:
-                # Trust the staged .py over an unstaged/stashed .ipynb regardless of mtime
-                subprocess.run(
-                    [sys.executable, "-m", "jupytext", "--to", "ipynb", "--update", str(py_path)],
-                    check=True,
-                )
+                # Trust the staged .py over an unstaged .ipynb regardless of mtime
+                _run_module("jupytext", "--to", "ipynb", "--update", str(py_path))
             elif pre_commit and rel_nb in staged and rel_py not in staged:
-                # Trust the staged .ipynb over an unstaged/stashed .py regardless of mtime
-                subprocess.run(
-                    [sys.executable, "-m", "jupytext", "--to", "py:percent", str(nb_path)],
-                    check=True,
-                )
+                # Trust the staged .ipynb over an unstaged .py regardless of mtime
+                _run_module("jupytext", "--to", "py:percent", str(nb_path))
             else:
-                subprocess.run(
-                    [sys.executable, "-m", "jupytext", "--sync", str(nb_path)],
-                    check=True,
-                )
+                _run_module("jupytext", "--sync", str(nb_path))
             updated = True
 
         if _format_and_align(nb_path, py_path, root=root):
@@ -286,9 +274,11 @@ def sync_pairs(
         if updated:
             synced_pairs.append((rel_nb, rel_py))
 
-    status = check_all(pairs, root=root)
-    if status != 0:
-        return status
+    issues = _collect_issues(pairs, root=root)
+    if issues:
+        for issue in issues:
+            print(issue, file=sys.stderr)
+        return 1
 
     if synced_pairs:
         for rel_nb, rel_py in synced_pairs:
@@ -305,16 +295,14 @@ def sync_pairs(
     if pre_commit:
         return _check_git_index(root, pairs)
 
+    print(f"All {len(pairs)} paired notebook(s) are in sync.")
     return 0
 
 
 def check_all(pairs: list[tuple[Path, Path]], root: Path = REPO_ROOT) -> int:
-    all_issues: list[str] = []
-    for nb_path, py_path in pairs:
-        all_issues.extend(check_pair(nb_path, py_path, root=root))
-
-    if all_issues:
-        for issue in all_issues:
+    issues = _collect_issues(pairs, root=root)
+    if issues:
+        for issue in issues:
             print(issue, file=sys.stderr)
         print(
             "\nNotebooks and Jupytext scripts are out of sync. "
