@@ -34,7 +34,7 @@
 
 ### Prerequisites
 
-Install **[uv](https://docs.astral.sh/uv/)**. It manages the pinned **Python 3.14** runtime ([`.python-version`](./.python-version)) and locked dependencies ([`uv.lock`](./uv.lock)).
+Install **[uv](https://docs.astral.sh/uv/)** (or enter the pinned Nix shell via [`flake.nix`](./flake.nix) / `direnv allow`, which provides `uv`, `just`, and OpenMP runtime support on macOS). `uv` manages the pinned **Python 3.14** runtime ([`.python-version`](./.python-version)) and locked dependencies ([`uv.lock`](./uv.lock)).
 
 > **Note:** Python is pinned to `3.14` because `catboost` prebuilt wheels currently top out at CPython 3.14.
 
@@ -76,9 +76,9 @@ just hooks       # Run all prek hooks across tracked files
 ## 🪄 Tech/frameworks used
 
 - [Python 3.14](https://www.python.org/) & [uv](https://docs.astral.sh/uv/): Python runtime, dependency locking, and `uv audit`.
-- [JupyterLab 4](https://jupyter.org/), [Jupyter Notebook 7](https://jupyter.org/), & [Jupytext](https://jupytext.readthedocs.io/): Interactive notebooks paired with `py:percent` scripts.
+- [JupyterLab 4](https://jupyter.org/) & [Jupytext](https://jupytext.readthedocs.io/): Interactive notebooks paired with `py:percent` scripts.
 - [Ruff](https://docs.astral.sh/ruff/), [ty](https://docs.astral.sh/ty/), & [prek](https://prek.j178.dev/): Linting, formatting, type checking, and Git hooks.
-- [Polars](https://pola.rs/), [NumPy](https://numpy.org/), [SciPy](https://scipy.org/), [scikit-learn](https://scikit-learn.org/), [XGBoost](https://xgboost.readthedocs.io/), [LightGBM](https://lightgbm.readthedocs.io/), [CatBoost](https://github.com/catboost/catboost), [Matplotlib](https://matplotlib.org/), and [seaborn](https://seaborn.pydata.org/).
+- [Polars](https://pola.rs/), [NumPy](https://numpy.org/), [SciPy](https://scipy.org/), [scikit-learn](https://scikit-learn.org/), [XGBoost](https://xgboost.readthedocs.io/), [LightGBM](https://lightgbm.readthedocs.io/), [CatBoost](https://github.com/catboost/catboost), [GPBoost](https://github.com/fabsig/GPBoost), [PyTabKit](https://github.com/dholzmueller/pytabkit), [TabICL](https://github.com/soda-inria/tabicl), [PyTorch](https://pytorch.org/), [Matplotlib](https://matplotlib.org/), and [seaborn](https://seaborn.pydata.org/).
 
 ## 📃 License
 

@@ -1,41 +1,53 @@
-"""Plotting and statistical helpers for the Titanic notebook."""
+"""Plotting, statistical, calibration, and conformal helpers for the Titanic notebook."""
 
 from titanic_helpers.plotting import (
     apply_theme,
     plot_ablation_progression,
     plot_age_survival_distribution,
     plot_baseline_cv_comparison,
+    plot_block_importance,
     plot_effect_size_comparison,
     plot_fare_transformation,
     plot_missingness_comparison,
     plot_numerical_correlations,
     plot_oof_diagnostics,
-    plot_permutation_importance,
     plot_sex_pclass_age_interaction,
+    plot_subgroup_uncertainty_and_gains,
     plot_survival_overview_grid,
 )
 from titanic_helpers.stats import (
+    CorpDecomposition,
+    bayesian_correlated_ttest,
+    corp_brier_decomposition,
     cramers_v,
-    eta_squared,
+    greedy_ensemble_weights,
+    mondrian_conformal_oof,
+    omega_squared,
     pairwise_corr,
     summarize_dataset_schema,
 )
 
 __all__ = [
+    "CorpDecomposition",
     "apply_theme",
+    "bayesian_correlated_ttest",
+    "corp_brier_decomposition",
     "cramers_v",
-    "eta_squared",
+    "greedy_ensemble_weights",
+    "mondrian_conformal_oof",
+    "omega_squared",
     "pairwise_corr",
     "plot_ablation_progression",
     "plot_age_survival_distribution",
     "plot_baseline_cv_comparison",
+    "plot_block_importance",
     "plot_effect_size_comparison",
     "plot_fare_transformation",
     "plot_missingness_comparison",
     "plot_numerical_correlations",
     "plot_oof_diagnostics",
-    "plot_permutation_importance",
     "plot_sex_pclass_age_interaction",
+    "plot_subgroup_uncertainty_and_gains",
     "plot_survival_overview_grid",
     "summarize_dataset_schema",
 ]

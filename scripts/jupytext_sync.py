@@ -19,7 +19,6 @@ IGNORED_DIRS = {
     ".venv",
     ".virtual_documents",
     "__pycache__",
-    "catboost_info",
 }
 
 
