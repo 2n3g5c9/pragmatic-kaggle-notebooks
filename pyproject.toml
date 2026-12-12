@@ -1,0 +1,108 @@
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[project]
+name = "kaggle-notebooks"
+version = "0.1.0"
+description = "Kaggle machine learning notebooks."
+readme = "README.md"
+license = "MIT"
+# Pinned to Python 3.14 while CatBoost 1.2.x prebuilt wheels stop at cp314.
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "catboost>=1.2.10",
+    "catppuccin-jupyterlab>=0.2.5",
+    "gpboost>=1.8.0",
+    "ipykernel>=7.0.0",
+    "jupyter-ruff>=0.3.1",
+    "jupyterlab>=4.5.0",
+    "jupyterlab-execute-time>=3.3.0",
+    "jupyterlab-lsp>=5.3.0",
+    "jupytext>=1.19.0",
+    "kaggle>=2.0.0",
+    "lightgbm>=4.6.0",
+    "matplotlib>=3.10.0",
+    "numpy>=2.3.3",
+    "polars>=2.2.0",
+    "pytabkit>=1.8.0",
+    "scikit-learn>=1.8.0",
+    "scipy>=1.16.0",
+    "seaborn>=0.13.2",
+    "tabicl>=2.2.0",
+    "torch>=2.10.0",
+    "xgboost>=3.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "nbconvert>=7.16.0",
+    "prek>=0.5.0",
+    "pytest>=9.0.0",
+    "ruff>=0.17.0",
+    "ty>=0.0.100",
+]
+
+[tool.jupytext]
+formats = "ipynb,py:percent"
+cell_metadata_filter = "-_uuid,-scrolled,-trusted"
+
+[tool.uv]
+exclude-newer = "7 days"
+
+[tool.uv.build-backend]
+module-name = "kaggle_style"
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "F",    # Pyflakes
+    "W",    # pycodestyle warnings
+    "I",    # isort
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "SIM",  # flake8-simplify
+    "NPY",  # NumPy-specific rules
+    "PERF", # Perflint
+    "RUF",  # Ruff-specific rules
+]
+
+[tool.ruff.lint.per-file-ignores]
+"*.ipynb" = [
+    "E402", # Notebooks intentionally introduce imports in later sections
+]
+"titanic-machine-learning-from-disaster/notebook/titanic-a-pragmatic-approach.py" = [
+    "B018", # Cell-final display expressions in Jupytext percent scripts
+    "E402", # Notebooks intentionally introduce imports in later sections
+    "E501", # Markdown prose comments in # %% [markdown] cells
+]
+
+[tool.ruff.format]
+docstring-code-format = true
+exclude = [
+    "titanic-machine-learning-from-disaster/notebook/titanic-a-pragmatic-approach.py", # Code cells are formatted in .ipynb and synced via Jupytext
+]
+
+[tool.ty.environment]
+python-version = "3.14"
+root = ["./src"]
+extra-paths = ["titanic-machine-learning-from-disaster/notebook"]
+
+[tool.pytest]
+testpaths = ["tests"]
+pythonpath = ["titanic-machine-learning-from-disaster/notebook"]
+addopts = ["-ra", "--strict-markers"]

@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.jpg binary
+*.png binary
+
+# Mark Jupytext .py mirrors as generated for GitHub diffs and language stats
+**/notebook/*.py linguist-generated=true

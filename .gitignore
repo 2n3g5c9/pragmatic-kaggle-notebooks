@@ -1,3 +1,31 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.python-version.local
+.env
+.env.*
+!.env.example
+
+# Tool caches & Nix/direnv
+.ruff_cache/
+.direnv/
+
+# Jupyter
+.ipynb_checkpoints/
+.virtual_documents/
+
+# Competition data & outputs
+input/
 inputs/
+output/
 outputs/
+*.csv
+*.parquet
+*.zip
+
+# Editors & OS
 .idea/
+.vscode/
+.DS_Store

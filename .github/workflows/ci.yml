@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: "latest-known"
+          enable-cache: true
+          require-checksums: true
+
+      - name: Install Python and dependencies
+        run: uv sync --locked
+
+      - name: Verify Jupytext notebook sync
+        run: uv run --locked python scripts/jupytext_sync.py --check
+
+      - name: Run prek hooks
+        run: uv run --locked prek run --all-files
+
+      - name: Audit dependencies with uv
+        run: uv audit --locked --preview-features audit-command
