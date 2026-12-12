@@ -8,10 +8,9 @@ __pycache__/
 .env.*
 !.env.example
 
-# Tool caches
+# Tool caches & Nix/direnv
 .ruff_cache/
-.pytest_cache/
-.mypy_cache/
+.direnv/
 
 # Jupyter
 .ipynb_checkpoints/
@@ -22,7 +21,6 @@ input/
 inputs/
 output/
 outputs/
-catboost_info/
 *.csv
 *.zip
 

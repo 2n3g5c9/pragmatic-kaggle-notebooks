@@ -18,10 +18,9 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from matplotlib.ticker import FuncFormatter, PercentFormatter
 from matplotlib.typing import LineStyleType
-from sklearn.calibration import calibration_curve
-from sklearn.metrics import accuracy_score, brier_score_loss, confusion_matrix
+from sklearn.metrics import accuracy_score, confusion_matrix
 
-from titanic_helpers.stats import pairwise_corr
+from titanic_helpers.stats import corp_brier_decomposition, pairwise_corr
 
 COLORS: dict[str, str] = {
     "canvas": "#FFFFFF",
@@ -56,25 +55,12 @@ EMBARKED_LABELS: dict[str, str] = {"S": "Southampton", "C": "Cherbourg", "Q": "Q
 SEX_LABELS: dict[str, str] = {"male": "Male", "female": "Female"}
 PCLASS_LABELS: dict[int, str] = {1: "1st Class", 2: "2nd Class", 3: "3rd Class"}
 
-PERM_FEATURE_LABELS: dict[str, str] = {
-    "Sex": "Sex",
-    "Name": "Name (Title)",
-    "Pclass": "Passenger Class",
-    "Age": "Age",
-    "SibSp": "Siblings / Spouses",
-    "Parch": "Parents / Children",
-    "TicketGroupSize": "Ticket Group Size",
-    "Embarked": "Port of Embarkation",
-    "Fare": "Fare",
-    "Cabin": "Cabin (HasCabin)",
-}
-
 ABLATION_PALETTE: dict[str, str] = {
     "Logistic Regression": COLORS["train"],
     "Calibrated SVC": COLORS["accent"],
-    "K-Nearest Neighbors": COLORS["test"],
     "Random Forest": COLORS["survived"],
     "XGBoost": COLORS["ink"],
+    "CatBoost": COLORS["perished_dark"],
 }
 
 
@@ -351,8 +337,18 @@ def plot_missingness_comparison(train_df: pl.DataFrame, test_df: pl.DataFrame) -
     shift = bar_h / 2 + 0.02
 
     split_bars = [
-        (-shift, incomplete_rows["train_rate"].to_numpy(), incomplete_rows["Train Nulls"].to_list(), COLORS["train"]),
-        (shift, incomplete_rows["test_rate"].to_numpy(), incomplete_rows["Test Nulls"].to_list(), COLORS["test"]),
+        (
+            -shift,
+            incomplete_rows["train_rate"].to_numpy(),
+            incomplete_rows["Train Nulls"].to_list(),
+            COLORS["train"],
+        ),
+        (
+            shift,
+            incomplete_rows["test_rate"].to_numpy(),
+            incomplete_rows["Test Nulls"].to_list(),
+            COLORS["test"],
+        ),
     ]
     for offset, rates, counts, color in split_bars:
         ax.barh(y_pos + offset, np.ones_like(rates), height=bar_h, color=COLORS["track"])
@@ -370,7 +366,9 @@ def plot_missingness_comparison(train_df: pl.DataFrame, test_df: pl.DataFrame) -
             )
 
     ax.set_yticks(y_pos)
-    ax.set_yticklabels(incomplete_rows["Feature"].to_list(), fontweight="medium", color=COLORS["ink"])
+    ax.set_yticklabels(
+        incomplete_rows["Feature"].to_list(), fontweight="medium", color=COLORS["ink"]
+    )
     ax.invert_yaxis()
     ax.set_xlim(0, 1.02)
     ax.set_xticks([0.0, 0.25, 0.50, 0.75, 1.0])
@@ -395,6 +393,7 @@ def plot_missingness_comparison(train_df: pl.DataFrame, test_df: pl.DataFrame) -
 
 def plot_effect_size_comparison(assoc_df: pl.DataFrame, n_train: int, n_test: int) -> None:
     """Plot a grouped dumbbell comparison of Train vs. Test feature-feature effect sizes."""
+
     def _sorted_block(metric: str) -> pl.DataFrame:
         return (
             assoc_df.filter(pl.col("Metric") == metric)
@@ -402,8 +401,8 @@ def plot_effect_size_comparison(assoc_df: pl.DataFrame, n_train: int, n_test: in
             .sort("_ord", descending=True)
         )
 
-    eta_block = _sorted_block("ANOVA eta^2")
-    v_block = _sorted_block("Cramer's V")
+    omega_block = _sorted_block("ANOVA omega^2")
+    v_block = _sorted_block("Bergsma Cramer's V")
 
     fig, ax = plt.subplots(figsize=(10.5, 5.4), constrained_layout=True)
 
@@ -413,8 +412,12 @@ def plot_effect_size_comparison(assoc_df: pl.DataFrame, n_train: int, n_test: in
     te_pts: list[float] = []
 
     section_specs = [
-        ("ANOVA η²  (Categorical → Continuous)", eta_block, 0.0),
-        ("Cramér's V  (Categorical ↔ Categorical)", v_block, len(eta_block) + 1.25),
+        ("ANOVA ω²  (Categorical → Continuous, unbiased)", omega_block, 0.0),
+        (
+            "Bergsma Cramér's Ṽ  (Categorical ↔ Categorical, bias-corrected)",
+            v_block,
+            len(omega_block) + 1.25,
+        ),
     ]
     for sec_title, block, y_start in section_specs:
         ax.text(
@@ -481,9 +484,9 @@ def plot_effect_size_comparison(assoc_df: pl.DataFrame, n_train: int, n_test: in
 
     _add_header(
         fig,
-        "Feature-Feature Associations Hold Steady Across Splits",
+        "Bias-Corrected Feature Associations Hold Steady Across Splits",
         (
-            "Scale-invariant effect sizes in Train vs. Test · "
+            "Finite-sample bias-corrected effect sizes in Train vs. Test · "
             "Strong Pclass → Fare link supports conditional imputation"
         ),
         legend_handles=[
@@ -659,11 +662,18 @@ def plot_age_survival_distribution(dataset: pl.DataFrame) -> None:
     _add_header(
         fig,
         "Age Alone Masks a Sharp Child-Survival Advantage",
-        "Overlaid kernel densities by outcome · Identical medians hide the ≤12 spike and 19\u201326 dip",
+        (
+            "Overlaid kernel densities by outcome · "
+            "Identical medians hide the ≤12 spike and 19\u201326 dip"
+        ),
         legend_handles=[
-            _line_handle(COLORS["survived"], f"Survived (n = {len(survived_vals):,})", linewidth=2.2),
             _line_handle(
-                COLORS["perished_dark"], f"Did not survive (n = {len(perished_vals):,})", linewidth=2.0
+                COLORS["survived"], f"Survived (n = {len(survived_vals):,})", linewidth=2.2
+            ),
+            _line_handle(
+                COLORS["perished_dark"],
+                f"Did not survive (n = {len(perished_vals):,})",
+                linewidth=2.0,
             ),
         ],
     )
@@ -681,7 +691,15 @@ def plot_fare_transformation(train_eda: pl.DataFrame) -> None:
     log_skew = float(log_fpp.skew(bias=False) or 0.0)
 
     fare_panels = [
-        (ax1, raw_fare, raw_skew, "Raw group ticket fare (£)", "Before · Raw group fare", COLORS["train"], True),
+        (
+            ax1,
+            raw_fare,
+            raw_skew,
+            "Raw group ticket fare (£)",
+            "Before · Raw group fare",
+            COLORS["train"],
+            True,
+        ),
         (
             ax2,
             log_fpp,
@@ -925,8 +943,8 @@ def plot_baseline_cv_comparison(
     baseline_df: pl.DataFrame,
     model_families: Mapping[str, str],
 ) -> None:
-    """Plot RSKF (5x10) vs. SGKF (Ticket-grouped) accuracy as a dot-and-interval chart."""
-    fig, ax = plt.subplots(figsize=(10.8, 5.1), constrained_layout=True)
+    """Plot RSKF vs. SGKF (TravelGroup-grouped) accuracy as a dot-and-interval chart."""
+    fig, ax = plt.subplots(figsize=(11.0, 5.4), constrained_layout=True)
     names = baseline_df["Model"].to_list()
     rskf_acc = baseline_df["RSKF Acc"].to_numpy()
     rskf_sd = baseline_df["RSKF SD"].to_numpy()
@@ -935,8 +953,11 @@ def plot_baseline_cv_comparison(
     y_pos = np.arange(len(names), dtype=float)
     display_names = [f"{n}  ({model_families.get(n, '')})" for n in names]
 
-    x_data_min, x_data_max = 0.785, 0.868
-    col_rskf_x, col_sgkf_x = 0.880, 0.898
+    x_data_min = min(0.785, float(np.min(np.minimum(rskf_acc - rskf_sd, sgkf_acc))) - 0.008)
+    x_data_max = max(0.868, float(np.max(np.maximum(rskf_acc + rskf_sd, sgkf_acc))) + 0.006)
+    col_rskf_x = x_data_max + 0.014
+    col_sgkf_x = x_data_max + 0.032
+    x_right = x_data_max + 0.044
 
     ax.hlines(y_pos, x_data_min, x_data_max, color=COLORS["grid"], linewidth=0.85, zorder=1)
     ax.hlines(
@@ -977,7 +998,7 @@ def plot_baseline_cv_comparison(
         zorder=5,
     )
 
-    ax.axvline(x_data_max + 0.002, color=COLORS["grid"], linewidth=0.9, zorder=1)
+    ax.axvline(x_data_max + 0.003, color=COLORS["grid"], linewidth=0.9, zorder=1)
     for col_x, label, color in (
         (col_rskf_x, "RSKF", COLORS["train"]),
         (col_sgkf_x, "SGKF", COLORS["survived"]),
@@ -1017,27 +1038,27 @@ def plot_baseline_cv_comparison(
     ax.set_yticks(y_pos)
     ax.set_yticklabels(display_names, color=COLORS["ink"])
     ax.set_ylim(len(names) - 0.35, -1.05)
-    ax.set_xlim(x_data_min, 0.908)
+    ax.set_xlim(x_data_min, x_right)
     ax.set_xticks([0.79, 0.81, 0.83, 0.85, 0.87])
     ax.xaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=0))
     ax.set_xlabel(
         "Cross-validation accuracy",
-        x=(0.5 * (x_data_min + x_data_max) - x_data_min) / (0.908 - x_data_min),
+        x=(0.5 * (x_data_min + x_data_max) - x_data_min) / (x_right - x_data_min),
     )
     _style_ax(ax, grid_axis="x", hide_left=True, hide_bottom=True)
 
     _add_header(
         fig,
-        "Linear & Kernel Models Match Gradient Boosted Trees",
+        "Five Model Families Span Linear, Kernel, Neural, Tree & Foundation Paradigms",
         (
-            "Inductive CV accuracy across 4 model families · "
-            "Shaded bands show ±1 SD across 5\u00d710 RSKF folds"
+            "Inductive CV accuracy across 8 models · "
+            "TabICL v2 leads strictly unseen TravelGroup generalization (SGKF) with zero tuning"
         ),
         legend_handles=[
-            _marker_handle(COLORS["train"], "RepeatedStratifiedKFold (5\u00d710, ±1 SD)"),
+            _marker_handle(COLORS["train"], "RepeatedStratifiedKFold (5\u00d75, ±1 SD)"),
             _marker_handle(
                 COLORS["survived"],
-                "StratifiedGroupKFold (Ticket-grouped)",
+                "StratifiedGroupKFold (TravelGroup-grouped)",
                 marker="D",
                 size=6.2,
             ),
@@ -1064,7 +1085,13 @@ def plot_ablation_progression(
         "5. + Sparse Deck\n& TicketPrefix",
     ]
 
-    ax.axvspan(selected_idx - 0.32, selected_idx + 0.32, color=COLORS["survived_soft"], alpha=0.35, zorder=0)
+    ax.axvspan(
+        selected_idx - 0.32,
+        selected_idx + 0.32,
+        color=COLORS["survived_soft"],
+        alpha=0.35,
+        zorder=0,
+    )
 
     end_points: list[tuple[float, str, str]] = []
     for m_name in model_names:
@@ -1129,87 +1156,106 @@ def plot_ablation_progression(
     ax.set_xticks(x_steps)
     ax.set_xticklabels(step_tick_labels[: len(x_steps)])
     ax.yaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=1))
-    ax.set_ylabel("Mean 5\u00d710 RSKF accuracy")
+    ax.set_ylabel("Mean 5\u00d75 RSKF accuracy")
     _style_ax(ax, grid_axis="y", hide_left=True)
 
     _add_header(
         fig,
         "Compact Domain Features Lift Every Model Family",
         (
-            "Leakage-free 5\u00d710 RSKF accuracy across ablation blocks · "
+            "Leakage-free 5\u00d75 RSKF accuracy across ablation blocks · "
             "Sparse Deck/TicketPrefix dummies hurt mean accuracy"
         ),
     )
     plt.show()
 
 
-def plot_permutation_importance(perm_df: pl.DataFrame) -> None:
-    """Plot OOF permutation importance with ±1 SD bands across outer folds."""
-    fig, ax = plt.subplots(figsize=(10.6, 4.9), constrained_layout=True)
-    y_pos = np.arange(len(perm_df), dtype=float)
-    raw_names = perm_df["Raw Column"].to_list()
-    drops = perm_df["Mean Acc Drop"].to_numpy()
-    sds = perm_df["SD Across Folds"].to_numpy()
-    is_driver = drops > 0.005
+def plot_block_importance(imp_df: pl.DataFrame) -> None:
+    """Plot Block/Grouped OOF Permutation Importance alongside LOCO refit Brier impact."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.6, 4.4), sharey=True, constrained_layout=True)
+    y_pos = np.arange(len(imp_df), dtype=float)
+    blocks = imp_df["Feature Block"].to_list()
+    perm_brier = imp_df["Block Perm ΔBrier"].to_numpy()
+    perm_sd = imp_df["Perm SD"].to_numpy()
+    loco_brier = imp_df["LOCO ΔBrier"].to_numpy()
 
-    x_min = min(-0.015, float(np.min(drops - sds)) - 0.005)
-    x_max = float(np.max(drops + sds)) + 0.022
+    for ax, vals, sds, xlabel, title, color in (
+        (
+            ax1,
+            perm_brier,
+            perm_sd,
+            "OOF Brier increase when block jointly permuted",
+            "Joint Block Permutation (preserves within-block correlation)",
+            COLORS["train"],
+        ),
+        (
+            ax2,
+            loco_brier,
+            None,
+            "OOF Brier increase when block dropped & refit",
+            "LOCO Refit Importance (conditional unique value)",
+            COLORS["survived"],
+        ),
+    ):
+        hi = float(np.max(vals + (sds if sds is not None else 0.0)))
+        lo = min(-0.002, float(np.min(vals - (sds if sds is not None else 0.0))) - 0.002)
+        span = max(hi - lo, 0.02)
+        ax.hlines(y_pos, lo, hi + 0.22 * span, color=COLORS["grid"], linewidth=0.75, zorder=1)
+        ax.axvline(0.0, color=COLORS["slate"], linewidth=0.9, alpha=0.7, zorder=2)
 
-    ax.hlines(y_pos, x_min, x_max, color=COLORS["grid"], linewidth=0.75, zorder=1)
-    ax.axvline(0.0, color=COLORS["slate"], linewidth=0.9, alpha=0.7, zorder=2)
+        for idx, val in enumerate(vals):
+            is_pos = val > 0.001
+            c = color if is_pos else COLORS["perished"]
+            if sds is not None:
+                sd = float(sds[idx])
+                ax.hlines(
+                    idx,
+                    val - sd,
+                    val + sd,
+                    color=c,
+                    linewidth=5.6,
+                    alpha=0.20,
+                    capstyle="round",
+                    zorder=2,
+                )
+            ax.hlines(idx, 0.0, val, color=c, linewidth=2.2, zorder=3)
+            ax.scatter(
+                val,
+                idx,
+                color=c,
+                s=76,
+                edgecolors=COLORS["canvas"],
+                linewidths=1.2,
+                zorder=5,
+            )
+            x_txt = max(val + (float(sds[idx]) if sds is not None else 0.0), 0.0) + 0.025 * span
+            ax.text(
+                x_txt,
+                idx,
+                f"{val:+.4f}",
+                ha="left",
+                va="center",
+                fontsize=8.4,
+                fontweight="semibold" if is_pos else "normal",
+                color=COLORS["ink"] if is_pos else COLORS["muted"],
+            )
 
-    for idx, (drop, sd, driver) in enumerate(zip(drops, sds, is_driver, strict=True)):
-        color = COLORS["train"] if driver else COLORS["perished"]
-        ax.hlines(
-            idx,
-            drop - sd,
-            drop + sd,
-            color=color,
-            linewidth=5.8,
-            alpha=0.18 if driver else 0.25,
-            capstyle="round",
-            zorder=2,
-        )
-        ax.hlines(idx, 0.0, drop, color=color, linewidth=2.2, zorder=3)
-        ax.scatter(
-            drop,
-            idx,
-            color=color,
-            s=78,
-            edgecolors=COLORS["canvas"],
-            linewidths=1.3,
-            zorder=5,
-        )
-        ax.text(
-            max(drop + sd, 0.0) + 0.0035,
-            idx,
-            f"{drop:+.1%}",
-            ha="left",
-            va="center",
-            fontsize=8.5,
-            fontweight="semibold" if driver else "normal",
-            color=COLORS["ink"] if driver else COLORS["muted"],
-        )
+        ax.set_xlim(lo, hi + 0.24 * span)
+        ax.set_xlabel(xlabel)
+        ax.set_title(title, loc="left", fontsize=9.6, color=COLORS["slate"])
+        _style_ax(ax, grid_axis="x", hide_left=True, hide_bottom=True)
 
-    ax.set_yticks(y_pos)
-    ax.set_yticklabels([PERM_FEATURE_LABELS.get(c, c) for c in raw_names], color=COLORS["ink"])
-    ax.invert_yaxis()
-    ax.set_xlim(x_min, x_max)
-    ax.xaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=1))
-    ax.set_xlabel("Mean out-of-fold accuracy drop when permuted")
-    _style_ax(ax, grid_axis="x", hide_left=True, hide_bottom=True)
+    ax1.set_yticks(y_pos)
+    ax1.set_yticklabels(blocks, color=COLORS["ink"], fontweight="medium")
+    ax1.invert_yaxis()
 
     _add_header(
         fig,
-        "Sex, Title, Class, Age & Family Drive Ensemble Accuracy",
+        "Grouped Feature Importance Without Off-Manifold Extrapolation",
         (
-            "Out-of-fold permutation importance for the inductive Soft Voting ensemble · "
-            "Shaded bands = ±1 SD across 5 outer folds"
+            "Correlated raw inputs (e.g. Sex + Name/Title) are evaluated jointly as domain blocks "
+            "via OOF Brier increase (higher = more important)"
         ),
-        legend_handles=[
-            _marker_handle(COLORS["train"], "Primary driver (> 0.5 pp drop)", size=7.0),
-            _marker_handle(COLORS["perished"], "Marginal / redundant input", size=7.0),
-        ],
     )
     plt.show()
 
@@ -1239,13 +1285,12 @@ def _plot_confusion_panel(ax: Axes, y_true: np.ndarray, oof_pred: np.ndarray, ac
     ax.set_title(f"Confusion Matrix · Acc = {acc:.1%}", loc="left", color=COLORS["slate"])
 
 
-def _plot_calibration_panel(
+def _plot_corp_calibration_panel(
     ax: Axes,
     y_true: np.ndarray,
     oof_prob: np.ndarray,
-    brier_val: float,
-) -> None:
-    prob_true, prob_pred = calibration_curve(y_true, oof_prob, n_bins=8, strategy="quantile")
+) -> tuple[float, float, float, float]:
+    corp = corp_brier_decomposition(y_true, oof_prob)
     diag = np.linspace(0.0, 1.0, 50)
     ax.fill_between(
         diag,
@@ -1269,29 +1314,32 @@ def _plot_calibration_panel(
         zorder=2,
     )
     ax.plot(
-        prob_pred,
-        prob_true,
-        marker="o",
-        linewidth=2.1,
-        markersize=6.6,
-        markeredgecolor=COLORS["canvas"],
-        markeredgewidth=1.2,
+        corp.p_sorted,
+        corp.p_iso,
+        linewidth=2.2,
         color=COLORS["train"],
         zorder=4,
+        label="CORP isotonic",
     )
     ax.text(
         0.04,
-        0.94,
-        f"Soft Vote\nBrier = {brier_val:.3f}",
+        0.95,
+        (
+            f"Brier = {corp.brier:.4f}\n"
+            f"DSC   = {corp.dsc:.4f}  (↑)\n"
+            f"MCB   = {corp.mcb:.4f}  (↓)\n"
+            f"Spiegelhalter p = {corp.spiegelhalter_p:.2f}"
+        ),
         ha="left",
         va="top",
-        fontsize=8.6,
-        fontweight="semibold",
-        color=COLORS["train"],
+        fontsize=8.2,
+        fontweight="medium",
+        color=COLORS["ink"],
+        family="monospace",
     )
     ax.text(
         0.96,
-        0.17,
+        0.16,
         "Prediction density",
         ha="right",
         va="bottom",
@@ -1301,10 +1349,11 @@ def _plot_calibration_panel(
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
     ax.set_box_aspect(1)
-    ax.set_xlabel("Mean predicted survival prob.")
-    ax.set_ylabel("Observed survival fraction")
-    ax.set_title("Probability Calibration", loc="left", color=COLORS["slate"])
+    ax.set_xlabel("Predicted survival prob.")
+    ax.set_ylabel("PAV isotonic event freq.")
+    ax.set_title("CORP Reliability Diagram", loc="left", color=COLORS["slate"])
     _style_ax(ax, grid_axis="both")
+    return corp.brier, corp.dsc, corp.mcb, corp.spiegelhalter_p
 
 
 def _plot_threshold_panel(
@@ -1342,10 +1391,11 @@ def _plot_threshold_panel(
         fontweight="semibold",
         color=COLORS["train"],
     )
+    text_x = 0.68 if best_t < 0.58 else 0.65
     ax.annotate(
-        f"Noisy edge peak\nt = {best_t:.2f} ({best_acc:.1%})",
+        f"Sample peak\nt = {best_t:.2f} ({best_acc:.1%})",
         xy=(best_t, best_acc),
-        xytext=(0.652, y_ceil - 0.0014),
+        xytext=(text_x, y_ceil - 0.0014),
         ha="right",
         va="top",
         fontsize=8.1,
@@ -1367,11 +1417,14 @@ def plot_oof_diagnostics(
     y_true: np.ndarray,
     oof_prob: np.ndarray,
     oof_pred: np.ndarray,
+    *,
+    title_subject: str = "Stage-1 Inductive GES Ensemble",
 ) -> None:
-    """Plot 3-panel OOF diagnostics: Confusion Matrix, Calibration Curve, Threshold Sensitivity."""
-    brier_val = float(brier_score_loss(y_true, oof_prob))
+    """Plot 3-panel OOF diagnostics: Confusion Matrix, CORP Reliability, Threshold Sensitivity."""
     thresholds = np.linspace(0.30, 0.70, 81)
-    thresh_accs = np.array([accuracy_score(y_true, (oof_prob >= t).astype(int)) for t in thresholds])
+    thresh_accs = np.array(
+        [accuracy_score(y_true, (oof_prob >= t).astype(int)) for t in thresholds]
+    )
     best_idx = int(np.argmax(thresh_accs))
     best_t = float(thresholds[best_idx])
     best_acc = float(thresh_accs[best_idx])
@@ -1379,15 +1432,167 @@ def plot_oof_diagnostics(
 
     fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(13.6, 4.9), constrained_layout=True)
     _plot_confusion_panel(ax1, y_true, oof_pred, acc_at_half)
-    _plot_calibration_panel(ax2, y_true, oof_prob, brier_val)
+    brier_val, dsc_val, mcb_val, sp_p = _plot_corp_calibration_panel(ax2, y_true, oof_prob)
     _plot_threshold_panel(ax3, thresholds, thresh_accs, acc_at_half, best_t, best_acc)
 
     _add_header(
         fig,
-        "Out-of-Fold Diagnostics: Inductive Soft Voting Ensemble",
+        f"Out-of-Fold Diagnostics: {title_subject}",
         (
-            f"Well-calibrated probabilities (Brier = {brier_val:.3f}) · "
-            f"Noisy edge peak at t = {best_t:.2f} argues for keeping t = 0.50"
+            f"CORP Brier = {brier_val:.4f} (DSC = {dsc_val:.4f}, MCB = {mcb_val:.4f}, "
+            f"Spiegelhalter p = {sp_p:.2f}) · Keeping calibrated t = 0.50"
+        ),
+    )
+    plt.show()
+
+
+def plot_subgroup_uncertainty_and_gains(
+    delta_df: pl.DataFrame,
+    conformal_df: pl.DataFrame,
+    *,
+    alpha: float = 0.10,
+) -> None:
+    """Plot Stage-1 -> Stage-2 subgroup error reduction beside Mondrian conformal uncertainty."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.8, 5.2), constrained_layout=True)
+
+    # Left panel: subgroup error counts before vs. after Stage-2 Hierarchical Group GLMM
+    top_err = delta_df.head(6)
+    labels_l = [
+        f"{SEX_LABELS.get(str(s), s)} · P{pc} ({ab})"
+        for s, pc, ab in top_err.select("Sex", "Pclass", "AgeBucket").iter_rows()
+    ]
+    ind_err = top_err["Inductive Errors"].to_numpy()
+    grp_err = top_err["Group-Aware Errors"].to_numpy()
+    y_l = np.arange(len(labels_l), dtype=float)
+    bar_h = 0.34
+
+    ax1.barh(
+        y_l - bar_h / 2, ind_err, height=bar_h, color=COLORS["perished"], label="Inductive GES"
+    )
+    ax1.barh(
+        y_l + bar_h / 2,
+        grp_err,
+        height=bar_h,
+        color=COLORS["survived"],
+        label="Stage-2 Hierarchical GLMM",
+    )
+    max_e = float(max(np.max(ind_err), np.max(grp_err), 1))
+    for idx, (e1, e2) in enumerate(zip(ind_err, grp_err, strict=True)):
+        diff = int(e2 - e1)
+        sign_str = f"{diff:+d}" if diff != 0 else "0"
+        ax1.text(
+            max(e1, e2) + 0.03 * max_e,
+            idx,
+            f"{int(e1)} → {int(e2)}  ({sign_str})",
+            ha="left",
+            va="center",
+            fontsize=8.3,
+            fontweight="semibold" if diff < 0 else "normal",
+            color=COLORS["survived"] if diff < 0 else COLORS["muted"],
+        )
+    ax1.set_yticks(y_l)
+    ax1.set_yticklabels(labels_l, color=COLORS["ink"])
+    ax1.invert_yaxis()
+    ax1.set_xlim(0, max_e * 1.38)
+    ax1.set_xlabel("Out-of-fold misclassified passengers")
+    ax1.set_title(
+        "Subgroup Error Reduction (Stage-1 → Stage-2)", loc="left", pad=24, color=COLORS["slate"]
+    )
+    ax1.legend(
+        loc="lower left",
+        bbox_to_anchor=(-0.02, 1.00),
+        ncol=2,
+        frameon=False,
+        fontsize=8.1,
+        columnspacing=1.2,
+    )
+    _style_ax(ax1, grid_axis="x", hide_left=True, hide_bottom=True)
+
+    # Right panel: Mondrian Conformal Prediction singleton vs. {0, 1} ambiguous share
+    conf_sorted = conformal_df.sort("Uncertain {0,1}", descending=True)
+    strata = conf_sorted["Stratum"].to_list()
+    counts = conf_sorted["Count"].to_list()
+    singletons = conf_sorted["Singleton Rate"].to_numpy()
+    uncertain = conf_sorted["Uncertain {0,1}"].to_numpy()
+    covs = conf_sorted["Coverage"].to_numpy()
+    y_r = np.arange(len(strata), dtype=float)
+
+    pretty_strata = []
+    for st, n in zip(strata, counts, strict=True):
+        sex_tok, pc_tok = str(st).split("_")
+        pretty_strata.append(f"{SEX_LABELS.get(sex_tok, sex_tok)} · {pc_tok} (n={n})")
+
+    ax2.barh(
+        y_r, singletons, height=0.56, color=COLORS["train"], label="Confident singleton {0} or {1}"
+    )
+    ax2.barh(
+        y_r,
+        uncertain,
+        left=singletons,
+        height=0.56,
+        color=COLORS["test"],
+        alpha=0.78,
+        label="Uncertain {0, 1} (abstain)",
+    )
+    for idx, (s_rate, u_rate, cov) in enumerate(zip(singletons, uncertain, covs, strict=True)):
+        if s_rate >= 0.18:
+            ax2.text(
+                s_rate / 2,
+                idx,
+                f"{s_rate:.0%}",
+                ha="center",
+                va="center",
+                fontsize=8.2,
+                fontweight="semibold",
+                color=COLORS["canvas"],
+            )
+        if u_rate >= 0.14:
+            ax2.text(
+                s_rate + u_rate / 2,
+                idx,
+                f"{u_rate:.0%}",
+                ha="center",
+                va="center",
+                fontsize=8.2,
+                fontweight="semibold",
+                color=COLORS["canvas"],
+            )
+        ax2.text(
+            1.02,
+            idx,
+            f"cov {cov:.1%}",
+            ha="left",
+            va="center",
+            fontsize=8.1,
+            color=COLORS["slate"],
+        )
+
+    ax2.set_yticks(y_r)
+    ax2.set_yticklabels(pretty_strata, color=COLORS["ink"])
+    ax2.invert_yaxis()
+    ax2.set_xlim(0.0, 1.24)
+    ax2.set_xticks([0.0, 0.25, 0.50, 0.75, 1.0])
+    ax2.xaxis.set_major_formatter(PercentFormatter(xmax=1, decimals=0))
+    ax2.set_xlabel(f"Share of passengers (Mondrian target ≥ {1.0 - alpha:.0%} per stratum)")
+    ax2.set_title(
+        "Mondrian Conformal Prediction Sets (Stage-2)", loc="left", pad=24, color=COLORS["slate"]
+    )
+    ax2.legend(
+        loc="lower left",
+        bbox_to_anchor=(-0.02, 1.00),
+        ncol=2,
+        frameon=False,
+        fontsize=8.1,
+        columnspacing=1.2,
+    )
+    _style_ax(ax2, grid_axis="x", hide_left=True, hide_bottom=True)
+
+    _add_header(
+        fig,
+        "Group Random Effects Cut Family Errors; Conformal Sets Quantify Remaining Ambiguity",
+        (
+            "Left: OOF error shift from Inductive GES to Stage-2 Hierarchical GLMM · "
+            f"Right: Group-conditional conformal uncertainty at {1.0 - alpha:.0%} target coverage"
         ),
     )
     plt.show()
