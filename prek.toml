@@ -61,6 +61,14 @@ types_or = ["python", "jupyter"]
 pass_filenames = false
 
 [[repos.hooks]]
+id = "pytest"
+name = "pytest"
+entry = "uv run --locked pytest -W error -q"
+language = "system"
+types_or = ["python"]
+pass_filenames = false
+
+[[repos.hooks]]
 id = "uv-audit"
 name = "uv dependency audit"
 entry = "uv audit --locked --preview-features audit-command"

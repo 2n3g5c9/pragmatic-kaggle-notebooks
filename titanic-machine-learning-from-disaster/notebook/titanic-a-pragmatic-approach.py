@@ -106,7 +106,7 @@ else:
 # ## Step 3: Exploratory data analysis <a id="step3"></a>
 #
 # ### 3.1. Import libraries, display settings & visualization theme
-# Data manipulation uses `polars`, editorial figures and statistical helpers live in [`titanic_helpers/`](./titanic_helpers/), and modeling spans **five distinct paradigms**: `scikit-learn` (linear, kernel, bagging), `xgboost`/`lightgbm`/`catboost` (GBDTs), `pytabkit` (`RealMLP`), `tabicl` (`TabICLv2` open-weight tabular foundation model), and `gpboost` (mixed-effects boosting).
+# Data manipulation uses `polars`, the shared editorial light/dark theme and HTML table renderer live in [`src/kaggle_style/`](../../src/kaggle_style/), Titanic figures and statistical helpers live in [`titanic_helpers/`](./titanic_helpers/), and modeling spans **five distinct paradigms**: `scikit-learn` (linear, kernel, bagging), `xgboost`/`lightgbm`/`catboost` (GBDTs), `pytabkit` (`RealMLP`), `tabicl` (`TabICLv2` open-weight tabular foundation model), and `gpboost` (mixed-effects boosting).
 
 # %%
 import importlib.metadata
@@ -119,12 +119,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-# Suppress benign third-party runtime/font notices so executed notebook outputs stay clean
+# Suppress benign third-party runtime notices so executed notebook outputs stay clean
 warnings.filterwarnings("ignore", message=r".*torch\.jit\.script.*")
 warnings.filterwarnings("ignore", module=r"pytabkit.*")
 warnings.filterwarnings("ignore", module=r"pytorch_lightning.*")
 warnings.filterwarnings("ignore", module=r"lightning_fabric.*")
-for _noisy_logger in ("pytorch_lightning", "lightning_fabric", "matplotlib.font_manager"):
+for _noisy_logger in ("pytorch_lightning", "lightning_fabric"):
     logging.getLogger(_noisy_logger).setLevel(logging.ERROR)
 
 import catboost
@@ -132,6 +132,7 @@ import gpboost as gpb
 import IPython
 import lightgbm as lgb
 import matplotlib
+import matplotlib.pyplot as plt
 import numpy as np
 import polars as pl
 import scipy as sp
@@ -139,6 +140,7 @@ import sklearn
 import torch
 import xgboost
 from catboost import CatBoostClassifier
+from IPython.display import display
 from numpy.polynomial.hermite import hermgauss
 from pytabkit import RealMLP_TD_Classifier
 from scipy.optimize import minimize_scalar
@@ -164,7 +166,6 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.svm import SVC
 from tabicl import TabICLClassifier
 from titanic_helpers import (
-    apply_theme,
     bayesian_correlated_ttest,
     corp_brier_decomposition,
     cramers_v,
@@ -186,6 +187,8 @@ from titanic_helpers import (
     summarize_dataset_schema,
 )
 from xgboost import XGBClassifier
+
+from kaggle_style import apply_theme, family_badge_styles, render_table
 
 # Render Polars tables cleanly without clipping columns or cluttering headers
 pl.Config.set_tbl_cols(20)
@@ -246,13 +249,25 @@ print(
     f"Train shape: {train_df.shape} | Test shape: {test_df.shape} | "
     f"Train survival rate: {train_surv_rate:.1%}"
 )
-train_df.sample(10, seed=0)
+render_table(
+    train_df.sample(10, seed=0),
+    title="Sample Training Records",
+    subtitle="10 randomly sampled rows from train.csv (seed = 0)",
+    wrap_columns={"Name"},
+    formats={"Fare": "£{:.2f}", "Age": "{:.1f}"},
+)
 
 # %%
-summarize_dataset_schema(train_df, test_df)
+render_table(
+    summarize_dataset_schema(train_df, test_df),
+    title="Dataset Schema & Split Profile",
+    subtitle="Column types, null rates, cardinality, and training summaries across splits",
+    key_column="Column",
+)
 
 # %%
 plot_missingness_comparison(train_df, test_df)
+plt.show()
 
 # %% [markdown]
 # Missingness profiles match closely across splits: `Cabin` is missing for ~77-78% of passengers, `Age` for ~20%, `Embarked` for 2 training rows, and `Fare` for 1 test row (`PassengerId = 1044`, a 3rd-class solo passenger from Southampton).
@@ -321,8 +336,15 @@ for clf_name, clf in (
     )
 
 display_c2st = pl.DataFrame(c2st_rows)
-print("Classifier Two-Sample Test (Train vs. Test):")
-print(display_c2st)
+display(
+    render_table(
+        display_c2st,
+        title="Classifier Two-Sample Test (Train vs. Test)",
+        subtitle="5-fold CV ROC-AUC calibrated against a 100-permutation null distribution",
+        key_column="C2ST Classifier",
+        formats={"Observed 5-Fold AUC": "{:.4f}", "Perm p-value (100 perms)": "{:.4f}"},
+    )
+)
 
 # 2. Marginal two-sample KS tests for numerical features
 ks_rows = []
@@ -339,7 +361,18 @@ for col in ["Age", "Fare", "SibSp", "Parch"]:
             "KS p-value": round(float(stat.pvalue), 4),
         }
     )
-pl.DataFrame(ks_rows)
+render_table(
+    pl.DataFrame(ks_rows),
+    title="Marginal Two-Sample KS Tests",
+    subtitle="Continuous feature distributions across Train (n = 891) vs. Test (n = 418)",
+    key_column="Feature",
+    formats={
+        "Train Median": "{:.2f}",
+        "Test Median": "{:.2f}",
+        "KS Statistic": "{:.4f}",
+        "KS p-value": "{:.4f}",
+    },
+)
 
 # %%
 # 3. Finite-sample bias-corrected effect sizes (Train vs. Test): ANOVA omega^2 & Bergsma Cramer's V
@@ -380,6 +413,7 @@ for col_a, col_b in [
 
 assoc_df = pl.DataFrame(assoc_rows)
 plot_effect_size_comparison(assoc_df, len(train_df), len(test_df))
+plt.show()
 
 # %% [markdown]
 # **Takeaway:** Permutation-calibrated C2ST confirms only borderline train-test separability (`RF AUC = 0.5356`, $p = 0.0495$; `LR AUC = 0.5316`, $p = 0.0594$), all marginal KS tests are strongly non-significant ($p > 0.70$), and bias-corrected $\omega^2$ / Bergsma $\tilde{V}$ confirm closely matched feature-feature structure across splits (`Pclass -> Fare` at $\omega^2 \approx 0.35\text{-}0.38$ directly justifies conditional `Fare` imputation).
@@ -394,10 +428,12 @@ plot_effect_size_comparison(assoc_df, len(train_df), len(test_df))
 
 # %%
 plot_numerical_correlations(train_df, test_df)
+plt.show()
 
 # %%
 # Age density by survival + age-band survival breakdown
 plot_age_survival_distribution(train_df)
+plt.show()
 
 age_band_enum = pl.Enum(
     ["Child (<=12)", "Teen (13-18)", "Young adult (19-26)", "Adult (27-40)", "Older (41+)"]
@@ -430,7 +466,18 @@ age_bands = (
     )
     .sort("AgeBand")
 )
-age_bands
+render_table(
+    age_bands,
+    title="Survival Breakdown by Age Band & Sex",
+    subtitle="Children (≤12) show a sharp survival surge, especially among boys",
+    key_column="AgeBand",
+    highlight_rows=[0],
+    formats={
+        "Overall Survival": "{:.1%}",
+        "Male Survival": "{:.1%}",
+        "Female Survival": "{:.1%}",
+    },
+)
 
 # %% [markdown]
 # The age-band breakdown exposes two non-monotonic patterns masked by identical medians (`28 yr`):
@@ -551,18 +598,32 @@ train_eda = train_eda.with_columns(
 
 # Shared tickets show that Fare records the total group booking price across Train + Test
 ticket_preview_cols = ["PassengerId", "Pclass", "Name", "Ticket", "Fare", "SibSp", "Parch"]
-pl.concat(
-    [
-        train_df.select(ticket_preview_cols).with_columns(pl.lit("train").alias("Split")),
-        test_df.select(ticket_preview_cols).with_columns(pl.lit("test").alias("Split")),
-    ]
-).filter(pl.col("Ticket").is_in(["PC 17755", "19950"])).sort("Ticket", "PassengerId")
+shared_ticket_preview = (
+    pl.concat(
+        [
+            train_df.select(ticket_preview_cols).with_columns(pl.lit("train").alias("Split")),
+            test_df.select(ticket_preview_cols).with_columns(pl.lit("test").alias("Split")),
+        ]
+    )
+    .filter(pl.col("Ticket").is_in(["PC 17755", "19950"]))
+    .sort("Ticket", "PassengerId")
+)
+render_table(
+    shared_ticket_preview,
+    title="Shared-Ticket Bookings Spanning Train & Test",
+    subtitle="Fare records the total group booking price across all ticket-mates",
+    key_column="Ticket",
+    wrap_columns={"Name"},
+    formats={"Fare": "£{:.2f}"},
+)
 
 # %%
 plot_fare_transformation(train_eda)
+plt.show()
 
 # %%
 plot_survival_overview_grid(train_eda)
+plt.show()
 
 # %%
 # Stratified confounding & MNAR check within Pclass x Sex strata
@@ -594,7 +655,21 @@ print(
     f"(survival = {zero_fare_surv:.1%}), "
     f"{int((test_df['Fare'].fill_null(-1.0) == 0.0).sum())} in test."
 )
-strat_check
+render_table(
+    strat_check,
+    title="Stratified Confounding & MNAR Check (Pclass \u00d7 Sex)",
+    subtitle=(
+        "HasCabin, AgeMissing, and Embarked retain predictive signal within demographic strata"
+    ),
+    formats={
+        "Surv (HasCabin)": "{:.1%}",
+        "Surv (NoCabin)": "{:.1%}",
+        "Surv (Age Known)": "{:.1%}",
+        "Surv (Age Null)": "{:.1%}",
+        "Surv (C)": "{:.1%}",
+        "Surv (S)": "{:.1%}",
+    },
+)
 
 # %% [markdown]
 # **Confounding & MNAR findings:**
@@ -604,6 +679,7 @@ strat_check
 
 # %%
 plot_sex_pclass_age_interaction(train_df)
+plt.show()
 
 # %% [markdown]
 # **3-way interaction takeaway:**
@@ -1138,10 +1214,31 @@ for spec in MODEL_SPECS:
     )
 
 baseline_df = pl.DataFrame(baseline_rows).sort("RSKF Brier")
-baseline_df
+render_table(
+    baseline_df,
+    title="Five-Family Baseline Cross-Validation Arena",
+    subtitle=(
+        "Sorted by 5\u00d75 RSKF Brier score (lower is better) · "
+        "TabICL v2 leads Brier & unseen-group SGKF"
+    ),
+    key_column="Model",
+    highlight_rows=[0],
+    badge_columns={"Family": family_badge_styles()},
+    formats={
+        "Train Acc": "{:.1%}",
+        "RSKF Acc": "{:.1%}",
+        "RSKF SD": "±{:.1%}",
+        "RSKF AUC": "{:.4f}",
+        "RSKF Brier": "{:.4f}",
+        "SGKF Acc": "{:.1%}",
+        "SGKF Brier": "{:.4f}",
+        "Fit (s)": "{:.2f}",
+    },
+)
 
 # %%
 plot_baseline_cv_comparison(baseline_df, MODEL_FAMILIES)
+plt.show()
 
 # %% [markdown]
 # **Baseline takeaway:** All 5 families land tightly around `82.6%-83.7%` accuracy on `5x5 RSKF`, while **`TabICL v2`** (zero hyperparameter tuning, native `NaN` handling) achieves the lowest `RSKF Brier` (`0.1207`) and strongest strictly unseen-group accuracy (`SGKF = 84.1%`, `Brier = 0.1247`) — confirming TabArena's small-data finding that in-context tabular foundation models excel out of the box when $N < 1{,}000$. `RealMLP` (`83.0%` RSKF, `0.1247` Brier) matches classical learners cleanly as a modern neural baseline.
@@ -1197,10 +1294,18 @@ print(
     f"P(Engineered > Raw) = {bt_feat['p_a_better']:.1%}, "
     f"P(ROPE) = {bt_feat['p_rope']:.1%}, P(Raw > Engineered) = {bt_feat['p_b_better']:.1%}"
 )
-ablation_df
+render_table(
+    ablation_df,
+    title="Leakage-Free Feature-Block Ablation (5\u00d75 RSKF Accuracy)",
+    subtitle="Compact engineered block peaks on 5-model mean (+0.99 pp over raw clean)",
+    key_column="Feature Set",
+    highlight_rows=[3],
+    formats={col: "{:.1%}" for col in [*ablation_models, "Mean Acc"]},
+)
 
 # %%
 plot_ablation_progression(ablation_df, ablation_models)
+plt.show()
 
 # %%
 # Native GBDT Missing-Incorporated-in-Attributes (MIA, raw NaN) vs. Linear MICE ablation
@@ -1235,7 +1340,20 @@ for m_name in ("XGBoost", "LightGBM", "CatBoost"):
             "Native MIA Brier": round(float(-mia_res["test_neg_brier_score"].mean()), 4),
         }
     )
-pl.DataFrame(mia_rows)
+render_table(
+    pl.DataFrame(mia_rows),
+    title="Native GBDT MIA (Raw NaN) vs. Linear MICE Imputation",
+    subtitle="5\u00d75 RSKF accuracy and Brier score across GBDT learners",
+    key_column="GBDT",
+    highlight_rows=[2],
+    formats={
+        "MICE Acc": "{:.1%}",
+        "Native MIA Acc": "{:.1%}",
+        "Acc Delta (MIA-MICE)": "{:+.2%}",
+        "MICE Brier": "{:.4f}",
+        "Native MIA Brier": "{:.4f}",
+    },
+)
 
 # %% [markdown]
 # **Ablation takeaways:**
@@ -1526,9 +1644,33 @@ ges_w_df = pl.DataFrame(
         "Mean GES Weight": [round(float(w), 3) for w in nested_rskf["ges_weights"]],
     }
 ).sort("Mean GES Weight", descending=True)
-print("\nLearned Caruana Greedy Ensemble Selection (GES) weights across 15 outer folds:")
-print(ges_w_df)
-nested_rskf["summary"].filter(pl.col("Model") != "Stage-2 Hierarchical GLMM")
+display(
+    render_table(
+        ges_w_df,
+        title="Caruana Greedy Ensemble Selection (GES) Weights",
+        subtitle="Mean simplex weights across 15 outer folds (3\u00d75 Repeated Nested CV)",
+        key_column="Model",
+        highlight_rows=[0],
+        badge_columns={"Family": family_badge_styles()},
+        formats={"Mean GES Weight": "{:.1%}"},
+    )
+)
+stage1_summary = nested_rskf["summary"].filter(pl.col("Model") != "Stage-2 Hierarchical GLMM")
+ges_idx = stage1_summary["Model"].to_list().index("GES (Inductive)")
+render_table(
+    stage1_summary,
+    title="Stage-1 Inductive Repeated Nested CV (3\u00d75 Outer \u00d7 5 Inner)",
+    subtitle="Sorted by Nested Brier score · Classical pipelines tuned on neg_brier_score",
+    key_column="Model",
+    highlight_rows=sorted({0, ges_idx}),
+    formats={
+        "Nested Acc": "{:.1%}",
+        "Acc SD": "±{:.1%}",
+        "Nested AUC": "{:.4f}",
+        "Nested Brier": "{:.4f}",
+        "Nested LogLoss": "{:.4f}",
+    },
+)
 
 # %%
 # Direct HPO objective check on the same 3x5 folds (reuses Brier-HPO metrics from nested_rskf)
@@ -1566,7 +1708,18 @@ print(
     f"Acc-HPO: Acc={acc_hpo_a:.4f}, Brier={acc_hpo_b:.4f} | "
     f"Brier-HPO: Acc={br_hpo_a:.4f}, Brier={br_hpo_b:.4f}"
 )
-hpo_cmp_df
+render_table(
+    hpo_cmp_df,
+    title="Inner HPO Objective Check: Accuracy vs. Brier Score",
+    subtitle="Evaluated on the exact same 3\u00d75 outer folds across all 6 tunable models",
+    key_column="Model",
+    formats={
+        "Acc-HPO Acc": "{:.1%}",
+        "Brier-HPO Acc": "{:.1%}",
+        "Acc-HPO Brier": "{:.4f}",
+        "Brier-HPO Brier": "{:.4f}",
+    },
+)
 
 # %% [markdown]
 # **Repeated nested-CV takeaway (Stage-1 Inductive):**
@@ -1677,7 +1830,19 @@ for blk_name, cols in FEATURE_BLOCKS:
 
 block_imp_df = pl.DataFrame(imp_rows).sort("Block Perm ΔBrier", descending=True)
 plot_block_importance(block_imp_df)
-block_imp_df
+plt.show()
+render_table(
+    block_imp_df,
+    title="Grouped Block Permutation & LOCO Refit Importance",
+    subtitle="OOF Brier increase when domain blocks are jointly permuted or dropped and refit",
+    key_column="Feature Block",
+    highlight_rows=[0],
+    formats={
+        "Block Perm ΔBrier": "{:+.4f}",
+        "Perm SD": "±{:.4f}",
+        "LOCO ΔBrier": "{:+.4f}",
+    },
+)
 
 # %%
 ind_ges_prob = nested_rskf["oof_probs"]["GES (Inductive)"]
@@ -1688,6 +1853,7 @@ plot_oof_diagnostics(
     ind_ges_pred,
     title_subject="Stage-1 Inductive GES Ensemble",
 )
+plt.show()
 
 # %%
 # Stage-1 subgroup error breakdown
@@ -1711,7 +1877,17 @@ subgroup_errors_ind = (
     )
     .sort("Errors", descending=True)
 )
-subgroup_errors_ind
+render_table(
+    subgroup_errors_ind,
+    title="Stage-1 Inductive GES Subgroup Error Breakdown",
+    subtitle="Sorted by misclassified count · Over 60% of errors cluster in P1 men and P3 women",
+    highlight_rows=[0, 1],
+    formats={
+        "True Survival": "{:.1%}",
+        "Mean Pred Prob": "{:.1%}",
+        "Accuracy": "{:.1%}",
+    },
+)
 
 # %% [markdown]
 # **Stage-1 diagnostic takeaways:**
@@ -1865,7 +2041,20 @@ print(
     f"  Brier    (ROPE ±0.002):    Δ = {-bt_brier['mean_diff']:+.4f} | "
     f"P(Stage-2 better)    = {bt_brier['p_a_better']:.1%}, P(ROPE) = {bt_brier['p_rope']:.1%}"
 )
-group_shootout_df
+render_table(
+    group_shootout_df,
+    title="Group-Aware Modeling Shootout: RSKF vs. Unseen-Group SGKF",
+    subtitle="Stage-2 Hierarchical GLMM maximizes shared-group RSKF with zero SGKF degradation",
+    key_column="Strategy",
+    highlight_rows=[3],
+    formats={
+        "RSKF Acc": "{:.1%}",
+        "RSKF AUC": "{:.4f}",
+        "RSKF Brier": "{:.4f}",
+        "SGKF Acc (0% overlap)": "{:.1%}",
+        "SGKF Brier": "{:.4f}",
+    },
+)
 
 # %% [markdown]
 # **Group-modeling takeaway:**
@@ -1888,11 +2077,14 @@ plot_oof_diagnostics(
     grp_glmm_prob,
     grp_glmm_pred,
     title_subject="Stage-2 Hierarchical Group GLMM (Selected Model)",
+    baseline_oof_prob=ind_ges_prob,
+    baseline_label="Stage-1 GES",
 )
+plt.show()
 
 corp_ind = corp_brier_decomposition(y_raw, ind_ges_prob)
 corp_grp = corp_brier_decomposition(y_raw, grp_glmm_prob)
-pl.DataFrame(
+corp_cmp_df = pl.DataFrame(
     [
         {
             "Stage": "Stage-1 Inductive GES",
@@ -1915,6 +2107,22 @@ pl.DataFrame(
             "Spiegelhalter p": round(corp_grp.spiegelhalter_p, 3),
         },
     ]
+)
+render_table(
+    corp_cmp_df,
+    title="Stage-1 vs. Stage-2 Pooled OOF Calibration (CORP Decomposition)",
+    subtitle="Stage-2 random intercepts lift discrimination (DSC ↑) while holding MCB near zero",
+    key_column="Stage",
+    highlight_rows=[1],
+    formats={
+        "OOF Acc": "{:.1%}",
+        "OOF AUC": "{:.4f}",
+        "Brier": "{:.4f}",
+        "UNC": "{:.4f}",
+        "DSC (↑)": "{:.4f}",
+        "MCB (↓)": "{:.4f}",
+        "Spiegelhalter p": "{:.3f}",
+    },
 )
 
 # %%
@@ -1955,7 +2163,19 @@ print(
     f"Uncertain {{0, 1}} = {(oof_set_sizes == 2).mean():.1%}"
 )
 plot_subgroup_uncertainty_and_gains(delta_err_df, conformal_df, alpha=0.10)
-conformal_df
+plt.show()
+render_table(
+    conformal_df,
+    title="Mondrian Conformal Prediction Summary (90% Target Coverage)",
+    subtitle="5-fold OOF coverage and ambiguity rates stratified by Sex \u00d7 Pclass",
+    key_column="Stratum",
+    formats={
+        "Coverage": "{:.1%}",
+        "Singleton Rate": "{:.1%}",
+        "Uncertain {0,1}": "{:.1%}",
+        "Quantile q": "{:.3f}",
+    },
+)
 
 # %% [markdown]
 # **Final-model audit takeaways:**
@@ -2046,9 +2266,25 @@ print(
     f"{test_uncertain.mean():.1%} uncertain {{0, 1}}"
 )
 
-pl.DataFrame(tuned_rows).with_columns(
-    pl.Series("GES Weight", [round(float(w), 3) for w in final_ges_w])
-).sort("GES Weight", descending=True)
+final_refit_df = (
+    pl.DataFrame(tuned_rows)
+    .with_columns(pl.Series("GES Weight", [round(float(w), 3) for w in final_ges_w]))
+    .sort("GES Weight", descending=True)
+)
+render_table(
+    final_refit_df,
+    title="Final Full-Data Refit & Caruana GES Weights",
+    subtitle="Refitted on all 891 training passengers; inner 5-fold OOF Brier guides final weights",
+    key_column="Model",
+    highlight_rows=[0],
+    badge_columns={"Family": family_badge_styles()},
+    wrap_columns={"Selected Hyperparameters"},
+    formats={
+        "5-Fold OOF Acc": "{:.1%}",
+        "5-Fold OOF Brier": "{:.4f}",
+        "GES Weight": "{:.1%}",
+    },
+)
 
 # %% [markdown]
 # ## Conclusions <a id="conclusions"></a>

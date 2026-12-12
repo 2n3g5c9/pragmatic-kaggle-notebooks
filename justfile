@@ -63,6 +63,11 @@ fmt-check:
 typecheck:
     uv run --locked ty check
 
+# Run headless plotting and helper tests with pytest
+[group('quality')]
+test:
+    uv run --locked pytest -W error
+
 # Audit locked dependencies for known vulnerabilities
 [group('quality')]
 audit:
@@ -75,7 +80,7 @@ hooks:
 
 # Run the full local CI verification suite
 [group('quality')]
-check: sync-check lint fmt-check typecheck audit
+check: sync-check lint fmt-check typecheck test audit
 
 # Remove local tool caches and generated scratch directories
 [group('maintenance')]

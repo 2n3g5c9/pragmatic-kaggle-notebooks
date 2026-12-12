@@ -1,3 +1,7 @@
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
 [project]
 name = "kaggle-notebooks"
 version = "0.1.0"
@@ -34,6 +38,7 @@ dependencies = [
 dev = [
     "nbconvert>=7.16.0",
     "prek>=0.5.0",
+    "pytest>=9.0.0",
     "ruff>=0.17.0",
     "ty>=0.0.100",
 ]
@@ -43,8 +48,10 @@ formats = "ipynb,py:percent"
 cell_metadata_filter = "-_uuid,-scrolled,-trusted"
 
 [tool.uv]
-package = false
 exclude-newer = "7 days"
+
+[tool.uv.build-backend]
+module-name = "kaggle_style"
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
@@ -92,4 +99,10 @@ exclude = [
 
 [tool.ty.environment]
 python-version = "3.14"
+root = ["./src"]
 extra-paths = ["titanic-machine-learning-from-disaster/notebook"]
+
+[tool.pytest]
+testpaths = ["tests"]
+pythonpath = ["titanic-machine-learning-from-disaster/notebook"]
+addopts = ["-ra", "--strict-markers"]
