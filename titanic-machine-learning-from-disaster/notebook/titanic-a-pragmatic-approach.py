@@ -32,7 +32,7 @@
 # %% [markdown]
 # ## Our data science workflow
 # * [**Step 1:** Defining the problem (description, proper scoring & objective)](#step1)
-# * [**Step 2:** Gathering the data (automatic downloading)](#step2)
+# * [**Step 2:** Gathering the data (automatic downloading & local Parquet cache)](#step2)
 # * [**Step 3:** Exploratory data analysis (C2ST shift, bias-corrected effect sizes, confounding & MNAR)](#step3)
 # * [**Step 4:** Leakage-free preprocessing, connected travel-group graph & feature pipeline](#step4)
 # * [**Step 5:** Five-family model arena, ablations, proper-scoring nested CV, GES & block interpretability](#step5)
@@ -70,37 +70,58 @@
 # ## Step 2: Gathering the data <a id="step2"></a>
 # The data is available online as 3 CSV files at [https://www.kaggle.com/competitions/titanic/data](https://www.kaggle.com/competitions/titanic/data).
 #
-# Let's download them automatically if they are not already on disk.
+# Let's download them automatically if they are not already cached on disk, and store them locally as `zstd`-compressed Parquet files (gitignored under `../input/`).
 
 # %%
 import subprocess
 import zipfile
 from pathlib import Path
 
+import polars as pl
+
 input_dir = Path("../input")
 input_dir.mkdir(parents=True, exist_ok=True)
 
-required_files = ("train.csv", "test.csv")
-files_on_disk = all((input_dir / filename).is_file() for filename in required_files)
+required_splits = ("train", "test")
+parquet_ready = all((input_dir / f"{split}.parquet").is_file() for split in required_splits)
 
-if not files_on_disk:
-    # Download the files using Kaggle credentials (kaggle auth login / KAGGLE_API_TOKEN)
-    result = subprocess.run(
-        ["kaggle", "competitions", "download", "-c", "titanic", "-p", str(input_dir)],
-        check=False,
-    )
-    archive = input_dir / "titanic.zip"
-    if result.returncode == 0 and archive.is_file():
-        with zipfile.ZipFile(archive) as zf:
-            zf.extractall(input_dir)
-        archive.unlink()
-        print("Files downloaded and extracted successfully.")
-    elif result.returncode == 0:
-        print("Files downloaded successfully.")
-    else:
-        print("An error occurred during download, check your Kaggle API credentials.")
+if parquet_ready:
+    print("Cached Parquet files are already on disk.")
 else:
-    print("Files are already on disk.")
+    csv_ready = all((input_dir / f"{split}.csv").is_file() for split in required_splits)
+    if not csv_ready:
+        # Download the files using Kaggle credentials (kaggle auth login / KAGGLE_API_TOKEN)
+        result = subprocess.run(
+            ["kaggle", "competitions", "download", "-c", "titanic", "-p", str(input_dir)],
+            check=False,
+        )
+        archive = input_dir / "titanic.zip"
+        if result.returncode == 0 and archive.is_file():
+            with zipfile.ZipFile(archive) as zf:
+                zf.extractall(input_dir)
+            archive.unlink()
+            print("Files downloaded and extracted successfully.")
+        elif result.returncode == 0:
+            print("Files downloaded successfully.")
+        else:
+            print("An error occurred during download, check your Kaggle API credentials.")
+
+    if all((input_dir / f"{split}.csv").is_file() for split in required_splits):
+        for csv_path in sorted(input_dir.glob("*.csv")):
+            parquet_path = csv_path.with_suffix(".parquet")
+            tmp_path = parquet_path.with_suffix(".parquet.tmp")
+            try:
+                pl.read_csv(csv_path).write_parquet(
+                    tmp_path,
+                    compression="zstd",
+                    compression_level=9,
+                )
+                tmp_path.replace(parquet_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            csv_path.unlink()
+        print("Converted CSV files to zstd-compressed Parquet cache.")
 
 # %% [markdown]
 # ## Step 3: Exploratory data analysis <a id="step3"></a>
@@ -134,7 +155,6 @@ import lightgbm as lgb
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
-import polars as pl
 import scipy as sp
 import sklearn
 import torch
@@ -241,8 +261,8 @@ print("\nInput directory:", ", ".join(p.name for p in sorted(input_dir.iterdir()
 # | **Embarked** | Port of embarkation | C = Cherbourg, Q = Queenstown, S = Southampton | Categorical |
 
 # %%
-train_df = pl.read_csv(input_dir / "train.csv")
-test_df = pl.read_csv(input_dir / "test.csv")
+train_df = pl.read_parquet(input_dir / "train.parquet")
+test_df = pl.read_parquet(input_dir / "test.parquet")
 
 train_surv_rate = float(train_df.select(pl.col("Survived").mean()).item())
 print(
@@ -252,7 +272,7 @@ print(
 render_table(
     train_df.sample(10, seed=0),
     title="Sample Training Records",
-    subtitle="10 randomly sampled rows from train.csv (seed = 0)",
+    subtitle="10 randomly sampled rows from train.parquet (seed = 0)",
     wrap_columns={"Name"},
     formats={"Fare": "£{:.2f}", "Age": "{:.1f}"},
 )

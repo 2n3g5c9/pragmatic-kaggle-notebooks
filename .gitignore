@@ -22,6 +22,7 @@ inputs/
 output/
 outputs/
 *.csv
+*.parquet
 *.zip
 
 # Editors & OS

@@ -65,7 +65,7 @@ just lab
 JUPYTER_CONFIG_PATH=.jupyter uv run jupyter lab
 ```
 
-To download Kaggle competition datasets from inside a notebook, configure your Kaggle API credentials in `~/.kaggle/kaggle.json` or `KAGGLE_API_TOKEN`.
+To download Kaggle competition datasets from inside a notebook, configure your Kaggle API credentials in `~/.kaggle/kaggle.json` or `KAGGLE_API_TOKEN`. Downloaded CSVs are cached locally as gitignored `zstd`-compressed Parquet files under each competition's `input/` directory.
 
 ## 🛠️ Notebook sync & checks
 
